@@ -26,17 +26,31 @@ extern "C" {
 #define TASK_INIT_DELAY_AI (400u)
 
 typedef struct {
-  /* Legacy success fields mean HAL enqueue success, NOT motor acknowledgement. */
+  /* 每轴独立记录入发送邮箱状态；入邮箱不代表电机收到指令。 */
   volatile uint32_t last_success_tick;
+  volatile float last_enqueued_output; /* 电机方向的归一化指令 */
   volatile uint32_t success_count;
   volatile uint32_t failure_count;
-  volatile uint32_t tx_status_register; /* Raw TSR snapshot; shared by all groups. */
-  volatile uint32_t bus_esr; /* Hardware ESR: bus-off, error counters and LEC. */
+  volatile uint32_t deferred_count;
+  volatile uint32_t bus_blocked;
+  volatile uint32_t tx_status_register;
+  volatile uint32_t bus_esr;
   volatile uint32_t free_mailboxes;
-  volatile uint32_t output_age_ms;
 } GimbalCANTxHealth_t;
 
-extern GimbalCANTxHealth_t gimbal_can_tx_health;
+extern GimbalCANTxHealth_t gimbal_can_tx_health[CAN_MOTOR_GIMBAL_NUM];
+extern volatile uint32_t gimbal_can_output_age_ms;
+uint8_t CAN_GimbalWorstTxAxis(uint32_t now, uint8_t pitch_enabled);
+
+enum {
+  CAN_RECOVERY_READY, CAN_RECOVERY_BUS_OFF, CAN_RECOVERY_WAIT_DISARM = 4,
+};
+extern volatile uint8_t can_recovery_state[BSP_CAN_NUM];
+extern volatile uint32_t can_bus_off_count[BSP_CAN_NUM];
+extern volatile uint32_t can_tx_expired_count[BSP_CAN_NUM];
+extern volatile uint8_t rc_link_online;
+extern volatile uint8_t gimbal_serial_control_active;
+extern volatile uint8_t gimbal_test_enable;
 
 /* One queue item binds attitude/rate to the actual sensor acquisition times. */
 typedef struct {

@@ -15,18 +15,12 @@
 /* 私有宏 */
 /* 私有变量 */
 extern Gimbal_t gimbal;
-extern volatile uint8_t gimbal_pitch_protect_active;
-extern volatile uint8_t gimbal_test_enable;
-extern volatile uint8_t gimbal_serial_control_active;
 extern volatile float gimbal_yaw_test_origin_rad;
 extern volatile float gimbal_pit_test_origin_rad;
 extern volatile uint8_t gimbal_test_stop_reason;
 extern volatile uint8_t gimbal_yaw_chirp_active;
 extern volatile uint8_t gimbal_yaw_chirp_down;
 extern volatile uint32_t gimbal_yaw_chirp_start_tick;
-extern volatile uint8_t gimbal_yaw_dither_enable;
-extern volatile float gimbal_yaw_dither_amplitude;
-extern volatile float gimbal_yaw_dither_frequency_hz;
 volatile GimbalTargetInput_t gimbal_target_input = {0};
 
 /* 与 sp_vision_25 的 VisionToGimbal 二进制布局一致，共 29 字节。 */
@@ -162,36 +156,19 @@ static uint8_t Gimbal_ParseNumber(const char *text, float *value) {
 
 static uint8_t Gimbal_LADRCParamsSafe(const LADRC_Params_t *p,
                                       float max_output) {
-  return p->r >= 0.5f && p->r <= 50.0f && p->b0 >= 10.0f &&
-         p->b0 <= 2000.0f && p->wc >= 0.2f && p->wc <= 50.0f &&
-         p->w0 >= 0.5f && p->w0 <= 200.0f && p->out_limit >= 0.005f &&
-         p->out_limit <= max_output;
+  return p->b0 >= 10.0f && p->b0 <= 2000.0f && p->wc >= 0.2f &&
+         p->wc <= 50.0f && p->w0 >= 0.5f && p->w0 <= 200.0f &&
+         p->out_limit >= 0.005f && p->out_limit <= max_output;
 }
 
 static uint8_t Gimbal_ParseLADRCParams(const char *text, LADRC_Params_t *p) {
-  float *value[5] = {&p->r, &p->b0, &p->wc, &p->w0, &p->out_limit};
+  float *value[4] = {&p->b0, &p->wc, &p->w0, &p->out_limit};
   const char *cursor = text;
-  for (uint8_t k = 0U; k < 5U; k++) {
+  for (uint8_t k = 0U; k < 4U; k++) {
     char *end;
     *value[k] = strtof(cursor, &end);
     if (end == cursor || !isfinite(*value[k])) return 0U;
-    if (k < 4U) {
-      if (*end != ',') return 0U;
-      cursor = end + 1;
-    } else if (*end != '\0') {
-      return 0U;
-    }
-  }
-  return 1U;
-}
-
-static uint8_t Gimbal_ParseFive(const char *text, float value[5]) {
-  const char *cursor = text;
-  for (uint8_t k = 0U; k < 5U; k++) {
-    char *end;
-    value[k] = strtof(cursor, &end);
-    if (end == cursor || !isfinite(value[k])) return 0U;
-    if (k < 4U) {
+    if (k < 3U) {
       if (*end != ',') return 0U;
       cursor = end + 1;
     } else if (*end != '\0') {
@@ -356,66 +333,6 @@ static void Gimbal_PrintFault(void) {
   return;
 }
 
-/* 台架校准在两轴卸力时手动采集端点。结果只存 RAM 并打印建议限位，不驱动电机顶住机械限位。 */
-static void Gimbal_PitchCalibrate(const char *action) {
-  static float angle[2];
-  static uint8_t captured;
-  const float margin_deg = 5.0f;
-  if (strcmp(action, "RESET") == 0) {
-    captured = 0U;
-    BSP_USB_Printf("ack:PCAL,reset\r\n");
-    return;
-  }
-  if (strcmp(action, "SHOW") == 0) {
-    if (captured != 3U) {
-      BSP_USB_Printf("err:PCAL,need_both_endpoints\r\n");
-      return;
-    }
-    const float low = fminf(angle[0], angle[1]);
-    const float high = fmaxf(angle[0], angle[1]);
-    const float bound = GIMBAL_PITCH_SAFE_LIMIT_RAD * M_RAD2DEG_MULT;
-    const float safe_low = fmaxf(low + margin_deg, -bound);
-    const float safe_high = fminf(high - margin_deg, bound);
-    if (safe_low >= safe_high) {
-      BSP_USB_Printf("err:PCAL,insufficient_travel\r\n");
-      return;
-    }
-    BSP_USB_Printf("ack:PCAL,measured_deg=%.3f,%.3f,suggested_deg=%.3f,%.3f\r\n",
-                   low, high, safe_low, safe_high);
-    return;
-  }
-  const uint8_t first = strcmp(action, "LOW") == 0;
-  if (!first && strcmp(action, "HIGH") != 0) {
-    BSP_USB_Printf("err:PCAL,use_RESET_LOW_HIGH_SHOW\r\n");
-    return;
-  }
-  osKernelLock();
-  const uint8_t relaxed = gimbal.mode == GIMBAL_MODE_RELAX &&
-      gimbal_serial_control_active == 0U && gimbal_test_enable == 0U;
-  const float pitch = gimbal.feedback.eulr.imu.pit;
-  const float pitch_rate = gimbal.feedback.eulr_rate.y;
-  const float encoder = gimbal.feedback.eulr.encoder.pit;
-  const uint8_t fresh = gimbal_protection_status.imu_age_ms <= 20U &&
-      gimbal_protection_status.accl_age_ms <= 20U &&
-      gimbal_protection_status.feedback_age_ms[GIMBAL_ACTR_PIT_IDX] <= 150U &&
-      gimbal_protection_status.feedback_count[GIMBAL_ACTR_PIT_IDX] != 0U;
-  osKernelUnlock();
-  if (!relaxed) {
-    BSP_USB_Printf("err:PCAL,stop_and_relax_first\r\n");
-    return;
-  }
-  if (!fresh || !isfinite(pitch) || !isfinite(encoder) ||
-      !isfinite(pitch_rate) || fabsf(pitch_rate) > 0.05f) {
-    BSP_USB_Printf("err:PCAL,hold_still_check_feedback\r\n");
-    return;
-  }
-  const uint8_t index = first ? 0U : 1U;
-  angle[index] = pitch * M_RAD2DEG_MULT;
-  captured |= (uint8_t)(1U << index);
-  BSP_USB_Printf("ack:PCAL,%s,imu_deg=%.3f,encoder_deg=%.3f\r\n",
-                 action, angle[index], Angle_Degrees360(encoder));
-}
-
 static void Gimbal_ParseCommand(char *cmd) {
   /* 命令名不区分大小写；数字指数接受大写 E。 */
   for (char *p = cmd; *p != '\0'; ++p) {
@@ -423,15 +340,10 @@ static void Gimbal_ParseCommand(char *cmd) {
   }
   if (strcmp(cmd, "HELP") == 0) {
     BSP_USB_Printf("ack:HELP,STOP ENABLE=1 ENABLE=YAW GET FAULT IMU GCAL HOLD CENTER "
-                   "PITCH=0/1 PCAL=RESET/LOW/HIGH/SHOW "
+                   "PITCH=0/1 CANSTAT "
                    "YAWREL= YAWABS= PITREL= PITABS=\r\n"
-                   "tuning: YCHIRP=UP/DOWN YPARAM= PPARAM= YDEAD= PDEAD= "
-                   "YFF= YFFPARAM= PFF= PFFPARAM= PGRAV= PGRAVPARAM= "
-                   "PFILTER= YDITHER= YDITHERPARAM=\r\n");
-    return;
-  }
-  if (strncmp(cmd, "PCAL=", 5) == 0) {
-    Gimbal_PitchCalibrate(cmd + 5);
+                   "tuning: YCHIRP=UP/DOWN YPARAM=b0,wc,w0,limit "
+                   "PPARAM=b0,wc,w0,limit STICKFF=0/1\r\n");
     return;
   }
   if (strcmp(cmd, "STOP") == 0 || strcmp(cmd, "ENABLE=0") == 0) {
@@ -483,11 +395,6 @@ static void Gimbal_ParseCommand(char *cmd) {
     if (!isfinite(yaw) || !isfinite(pit)) {
       Gimbal_SerialStop(GIMBAL_TEST_STOP_INVALID_FEEDBACK);
       BSP_USB_Printf("err:ENABLE,feedback\r\n");
-      return;
-    }
-    if (fabsf(pit) > GIMBAL_PITCH_SAFE_LIMIT_RAD) {
-      Gimbal_SerialStop(GIMBAL_TEST_STOP_PITCH_PROTECT);
-      BSP_USB_Printf("err:ENABLE,pitch_limit\r\n");
       return;
     }
     osKernelLock();
@@ -583,6 +490,35 @@ static void Gimbal_ParseCommand(char *cmd) {
     return;
   }
 
+  if (strcmp(cmd, "CANSTAT") == 0) {
+    osKernelLock();
+    const GimbalCANTxHealth_t yaw = gimbal_can_tx_health[CAN_MOTOR_GIMBAL_YAW];
+    const GimbalCANTxHealth_t pitch = gimbal_can_tx_health[CAN_MOTOR_GIMBAL_PIT];
+    const uint32_t yaw_rx = gimbal_protection_status.feedback_count[GIMBAL_ACTR_YAW_IDX];
+    const uint32_t pitch_rx = gimbal_protection_status.feedback_count[GIMBAL_ACTR_PIT_IDX];
+    const uint32_t rx_drop = gimbal_protection_status.rx_queue_drop_count;
+    const uint8_t recovery1 = can_recovery_state[BSP_CAN_1];
+    const uint8_t recovery2 = can_recovery_state[BSP_CAN_2];
+    const uint32_t off1 = can_bus_off_count[BSP_CAN_1];
+    const uint32_t off2 = can_bus_off_count[BSP_CAN_2];
+    osKernelUnlock();
+    BSP_USB_Printf(
+        "ack:CANSTAT,yaw=%lu,%lu,%lu,%lu,%lu,%08lX,%08lX,"
+        "pitch=%lu,%lu,%lu,%lu,%lu,%08lX,%08lX,rx_drop=%lu,"
+        "recovery=%u,%u,bus_off=%lu,%lu\r\n",
+        (unsigned long)yaw_rx, (unsigned long)yaw.success_count,
+        (unsigned long)yaw.failure_count, (unsigned long)yaw.deferred_count,
+        (unsigned long)yaw.free_mailboxes, (unsigned long)yaw.tx_status_register,
+        (unsigned long)yaw.bus_esr,
+        (unsigned long)pitch_rx, (unsigned long)pitch.success_count,
+        (unsigned long)pitch.failure_count, (unsigned long)pitch.deferred_count,
+        (unsigned long)pitch.free_mailboxes, (unsigned long)pitch.tx_status_register,
+        (unsigned long)pitch.bus_esr, (unsigned long)rx_drop,
+        (unsigned)recovery1, (unsigned)recovery2,
+        (unsigned long)off1, (unsigned long)off2);
+    return;
+  }
+
   if (strcmp(cmd, "GET") == 0) {
     const float yaw_travel =
         CircleError(gimbal.feedback.eulr.imu.yaw, gimbal_yaw_test_origin_rad,
@@ -590,92 +526,28 @@ static void Gimbal_ParseCommand(char *cmd) {
         M_RAD2DEG_MULT;
     BSP_USB_Printf(
         "ack:GET,en=%u,serial=%u,stop=%u,yaw=%.3f,travel=%.3f,"
-        "yp=%.4f,%.4f,%.4f,%.4f,%.4f,"
-        "pp=%.4f,%.4f,%.4f,%.4f,%.4f,"
-        "yff=%u,%.4f,%.4f,%.3f,%.3f,%.3f,"
-        "pff=%u,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f,"
-        "pgrav=%u,%.4f,%.3f,%.4f,"
-        "pit=%.3f,pit_target=%.3f,pitch_enable=%u,"
-        "ydead=%.3f,%u,pdead=%.3f,%u,pfilter=%.3f\r\n",
+        "yp=%.4f,%.4f,%.4f,%.4f,"
+        "pp=%.4f,%.4f,%.4f,%.4f,"
+        "pit=%.3f,pit_target=%.3f,pitch_enable=%u,stickff=%u\r\n",
         (unsigned int)gimbal_test_enable,
         (unsigned int)gimbal_serial_control_active,
         (unsigned int)gimbal_test_stop_reason,
         gimbal.feedback.eulr.imu.yaw * M_RAD2DEG_MULT, yaw_travel,
-        gimbal_ladrc_yaw_param.r, gimbal_ladrc_yaw_param.b0,
-        gimbal_ladrc_yaw_param.wc, gimbal_ladrc_yaw_param.w0,
-        gimbal_ladrc_yaw_param.out_limit, gimbal_ladrc_pit_param.r,
+        gimbal_ladrc_yaw_param.b0, gimbal_ladrc_yaw_param.wc,
+        gimbal_ladrc_yaw_param.w0, gimbal_ladrc_yaw_param.out_limit,
         gimbal_ladrc_pit_param.b0, gimbal_ladrc_pit_param.wc,
         gimbal_ladrc_pit_param.w0, gimbal_ladrc_pit_param.out_limit,
-        (unsigned int)gimbal_yaw_friction.enable,
-        gimbal_yaw_friction.static_output, gimbal_yaw_friction.coulomb_output,
-        gimbal_yaw_friction.deadband_rad * M_RAD2DEG_MULT,
-        gimbal_yaw_friction.transition_rad_s * M_RAD2DEG_MULT,
-        gimbal_yaw_friction.slew_per_s,
-        (unsigned int)gimbal_pitch_friction.enable,
-        gimbal_pitch_friction.static_output,
-        gimbal_pitch_friction.coulomb_output,
-        gimbal_pitch_friction.deadband_rad * M_RAD2DEG_MULT,
-        gimbal_pitch_friction.transition_rad_s * M_RAD2DEG_MULT,
-        gimbal_pitch_friction.slew_per_s, gimbal_pitch_friction.output,
-        (unsigned int)gimbal_pitch_gravity.enable,
-        gimbal_pitch_gravity.amplitude,
-        gimbal_pitch_gravity.phase_rad * M_RAD2DEG_MULT,
-        gimbal_pitch_gravity.output,
         gimbal.feedback.eulr.imu.pit * M_RAD2DEG_MULT,
         gimbal.setpoint.eulr.pit * M_RAD2DEG_MULT,
         (unsigned int)gimbal_ladrc_pit_enable,
-        gimbal_ladrc_yaw_param.deadband_rad * M_RAD2DEG_MULT,
-        (unsigned int)(gimbal.ladrc_active[GIMBAL_ACTR_YAW_IDX] != 0U &&
-                       gimbal.mode == GIMBAL_MODE_ABSOLUTE &&
-                       gimbal.ladrc[GIMBAL_ACTR_YAW_IDX].deadband_active != 0U),
-        gimbal_ladrc_pit_param.deadband_rad * M_RAD2DEG_MULT,
-        (unsigned int)(gimbal.ladrc_active[GIMBAL_ACTR_PIT_IDX] != 0U &&
-                       gimbal.mode == GIMBAL_MODE_ABSOLUTE &&
-                       gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].deadband_active != 0U),
-        gimbal_pitch_output_filter_hz);
-    return;
-  }
-
-  if (strncmp(cmd, "YDEAD=", 6) == 0 || strncmp(cmd, "PDEAD=", 6) == 0) {
-    float degree;
-    if (Gimbal_ParseNumber(cmd + 6, &degree) == 0U ||
-        degree < 0.0f || degree > 3.0f) {
-      BSP_USB_Printf("err:%cDEAD,range\r\n", cmd[0]);
-      return;
-    }
-    osKernelLock();
-    volatile LADRC_Params_t *p = cmd[0] == 'Y' ? &gimbal_ladrc_yaw_param :
-                                                &gimbal_ladrc_pit_param;
-    p->deadband_rad = degree * M_DEG2RAD_MULT;
-    osKernelUnlock();
-    BSP_USB_Printf("ack:%cDEAD=%.3f\r\n", cmd[0], degree);
-    return;
-  }
-
-  if (strncmp(cmd, "PFILTER=", 8) == 0) {
-    float frequency;
-    if (Gimbal_ParseNumber(cmd + 8, &frequency) == 0U ||
-        !(frequency == 0.0f || (frequency >= 5.0f && frequency <= 100.0f))) {
-      BSP_USB_Printf("err:PFILTER,range\r\n");
-      return;
-    }
-    /* 仅在两次试验之间、没有施加电流时修改输出滤波。 */
-    osKernelLock();
-    if (gimbal_test_enable != 0U || gimbal_serial_control_active != 0U) {
-      osKernelUnlock();
-      BSP_USB_Printf("err:PFILTER,stop_first\r\n");
-      return;
-    }
-    gimbal_pitch_output_filter_hz = frequency;
-    osKernelUnlock();
-    BSP_USB_Printf("ack:PFILTER=%.3f\r\n", frequency);
+        (unsigned int)gimbal_stick_ff_enable);
     return;
   }
 
   if (strncmp(cmd, "YPARAM=", 7) == 0 || strncmp(cmd, "PPARAM=", 7) == 0) {
     volatile LADRC_Params_t *params = cmd[0] == 'Y' ?
         &gimbal_ladrc_yaw_param : &gimbal_ladrc_pit_param;
-    LADRC_Params_t p = {.deadband_rad = params->deadband_rad};
+    LADRC_Params_t p;
     if (Gimbal_ParseLADRCParams(cmd + 7, &p) == 0U ||
         Gimbal_LADRCParamsSafe(&p, GIMBAL_NORMALIZED_OUTPUT_MAX) == 0U) {
       BSP_USB_Printf("err:%cPARAM,range\r\n", cmd[0]);
@@ -688,98 +560,9 @@ static void Gimbal_ParseCommand(char *cmd) {
     return;
   }
 
-  if (strcmp(cmd, "YFF=0") == 0 || strcmp(cmd, "YFF=1") == 0 ||
-      strcmp(cmd, "PFF=0") == 0 || strcmp(cmd, "PFF=1") == 0) {
-    volatile GimbalFrictionComp_t *friction = cmd[0] == 'Y' ?
-        &gimbal_yaw_friction : &gimbal_pitch_friction;
-    friction->enable = cmd[4] == '1' ? 1U : 0U;
-    BSP_USB_Printf("ack:%cFF=%u\r\n", cmd[0], (unsigned int)friction->enable);
-    return;
-  }
-
-  if (strncmp(cmd, "YFFPARAM=", 9) == 0 ||
-      strncmp(cmd, "PFFPARAM=", 9) == 0) {
-    float value[5];
-    if (Gimbal_ParseFive(cmd + 9, value) == 0U || value[0] < 0.0f ||
-        value[0] > 0.10f || value[1] < 0.0f || value[1] > value[0] ||
-        value[2] < 0.2f || value[2] > 3.0f || value[3] < 2.0f ||
-        value[3] > 30.0f || value[4] < 0.02f || value[4] > 0.50f) {
-      BSP_USB_Printf("err:%cFFPARAM,range\r\n", cmd[0]);
-      return;
-    }
-    volatile GimbalFrictionComp_t *friction = cmd[0] == 'Y' ?
-        &gimbal_yaw_friction : &gimbal_pitch_friction;
-    osKernelLock();
-    friction->static_output = value[0];
-    friction->coulomb_output = value[1];
-    friction->deadband_rad = value[2] * M_DEG2RAD_MULT;
-    friction->transition_rad_s = value[3] * M_DEG2RAD_MULT;
-    friction->slew_per_s = value[4];
-    osKernelUnlock();
-    BSP_USB_Printf("ack:%cFFPARAM\r\n", cmd[0]);
-    return;
-  }
-
-  if (strcmp(cmd, "PGRAV=0") == 0 || strcmp(cmd, "PGRAV=1") == 0) {
-    gimbal_pitch_gravity.enable = cmd[6] == '1' ? 1U : 0U;
-    BSP_USB_Printf("ack:PGRAV=%u\r\n",
-                   (unsigned int)gimbal_pitch_gravity.enable);
-    return;
-  }
-
-  if (strncmp(cmd, "PGRAVPARAM=", 11) == 0) {
-    float value[2];
-    const char *cursor = cmd + 11;
-    char *end;
-    value[0] = strtof(cursor, &end);
-    if (end == cursor || *end != ',' || !isfinite(value[0])) {
-      BSP_USB_Printf("err:PGRAVPARAM,format\r\n");
-      return;
-    }
-    cursor = end + 1;
-    value[1] = strtof(cursor, &end);
-    if (end == cursor || *end != '\0' || !isfinite(value[1]) ||
-        value[0] < -0.10f || value[0] > 0.10f || value[1] < -180.0f ||
-        value[1] > 180.0f) {
-      BSP_USB_Printf("err:PGRAVPARAM,range\r\n");
-      return;
-    }
-    osKernelLock();
-    gimbal_pitch_gravity.amplitude = value[0];
-    gimbal_pitch_gravity.phase_rad = value[1] * M_DEG2RAD_MULT;
-    osKernelUnlock();
-    BSP_USB_Printf("ack:PGRAVPARAM\r\n");
-    return;
-  }
-
-  if (strcmp(cmd, "YDITHER=0") == 0 || strcmp(cmd, "YDITHER=1") == 0) {
-    gimbal_yaw_dither_enable = cmd[8] == '1' ? 1U : 0U;
-    BSP_USB_Printf("ack:YDITHER=%u\r\n",
-                   (unsigned int)gimbal_yaw_dither_enable);
-    return;
-  }
-
-  if (strncmp(cmd, "YDITHERPARAM=", 13) == 0) {
-    const char *cursor = cmd + 13;
-    char *end;
-    float amplitude = strtof(cursor, &end);
-    if (end == cursor || *end != ',' || !isfinite(amplitude)) {
-      BSP_USB_Printf("err:YDITHERPARAM,format\r\n");
-      return;
-    }
-    cursor = end + 1;
-    float frequency = strtof(cursor, &end);
-    if (end == cursor || *end != '\0' || !isfinite(frequency) ||
-        amplitude < 0.0f || amplitude > 0.020f || frequency < 5.0f ||
-        frequency > 50.0f) {
-      BSP_USB_Printf("err:YDITHERPARAM,range\r\n");
-      return;
-    }
-    osKernelLock();
-    gimbal_yaw_dither_amplitude = amplitude;
-    gimbal_yaw_dither_frequency_hz = frequency;
-    osKernelUnlock();
-    BSP_USB_Printf("ack:YDITHERPARAM\r\n");
+  if (strcmp(cmd, "STICKFF=0") == 0 || strcmp(cmd, "STICKFF=1") == 0) {
+    gimbal_stick_ff_enable = cmd[8] == '1';
+    BSP_USB_Printf("ack:STICKFF=%u\r\n", (unsigned int)gimbal_stick_ff_enable);
     return;
   }
 
@@ -935,11 +718,9 @@ void Task_Info(void *argument) {
     float pit_rate_sp;
     float pit_rate_err;
     float pit_out;
-    float pit_encoder;
     float pit_control_target;
     float pit_ladrc_output;
     uint8_t pit_limit_active;
-    uint8_t pitch_protect;
     uint8_t mode;
     uint8_t enable;
     float yaw_actual_current;
@@ -967,37 +748,22 @@ void Task_Info(void *argument) {
     yaw_sp = gimbal.setpoint.eulr.yaw;
     yaw_fb = gimbal.feedback.eulr.imu.yaw;
     yaw_rate = gimbal.feedback.eulr_rate.z;
-    pid_angle_err = gimbal.pid[GIMBAL_PID_YAW_ANGLE_IDX].last.err;
-    yaw_rate_sp = gimbal.pid[GIMBAL_PID_YAW_ANGLE_IDX].last.out;
-    yaw_rate_err = gimbal.pid[GIMBAL_PID_YAW_OMEGA_IDX].last.err;
+    // 角度误差和速度误差都按控制方向计算，速度参考来自摇杆前馈
+    pid_angle_err = CircleError(yaw_sp, yaw_fb, M_2PI);
+    yaw_rate_sp = gimbal.reference_rate[GIMBAL_ACTR_YAW_IDX];
+    yaw_rate_err = yaw_rate_sp - yaw_rate;
     yaw_out = gimbal.out[GIMBAL_ACTR_YAW_IDX];
     yaw_encoder = gimbal.feedback.eulr.encoder.yaw;
-    if (gimbal_ladrc_yaw_enable != 0U) {
-      pid_angle_err = gimbal.ladrc[GIMBAL_ACTR_YAW_IDX].v1 -
-                      gimbal.ladrc[GIMBAL_ACTR_YAW_IDX].z1;
-      yaw_rate_sp = gimbal.ladrc[GIMBAL_ACTR_YAW_IDX].v2;
-      yaw_rate_err = gimbal.ladrc[GIMBAL_ACTR_YAW_IDX].v2 -
-                     gimbal.ladrc[GIMBAL_ACTR_YAW_IDX].z2;
-    }
     pit_sp = gimbal.setpoint.eulr.pit;
     pit_fb = gimbal.feedback.eulr.imu.pit;
     pit_rate = gimbal.feedback.eulr_rate.y;
-    pit_ctrl_angle_err = gimbal.pid[GIMBAL_PID_PIT_ANGLE_IDX].last.err;
-    pit_rate_sp = gimbal.pid[GIMBAL_PID_PIT_ANGLE_IDX].last.out;
-    pit_rate_err = gimbal.pid[GIMBAL_PID_PIT_OMEGA_IDX].last.err;
+    pit_ctrl_angle_err = CircleError(pit_sp, pit_fb, M_2PI);
+    pit_rate_sp = gimbal.reference_rate[GIMBAL_ACTR_PIT_IDX];
+    pit_rate_err = pit_rate_sp - pit_rate;
     pit_out = gimbal.out[GIMBAL_ACTR_PIT_IDX];
-    pit_encoder = gimbal.feedback.eulr.encoder.pit;
-    pit_control_target = gimbal.pit_control_target;
+    pit_control_target = gimbal.setpoint.eulr.pit;
     pit_ladrc_output = gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].output;
     pit_limit_active = gimbal.pit_limit_active;
-    if (gimbal_ladrc_pit_enable != 0U) {
-      pit_ctrl_angle_err = gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].v1 -
-                           gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].z1;
-      pit_rate_sp = gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].v2;
-      pit_rate_err = gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].v2 -
-                     gimbal.ladrc[GIMBAL_ACTR_PIT_IDX].z2;
-    }
-    pitch_protect = gimbal_pitch_protect_active;
     mode = (uint8_t)gimbal.mode;
     enable = gimbal_test_enable;
     yaw_actual_current = gimbal.feedback.motor.yaw_current;
@@ -1006,7 +772,7 @@ void Task_Info(void *argument) {
     pit_temp = gimbal.feedback.motor.pit_temp;
     yaw_origin = gimbal_yaw_test_origin_rad;
     stop_reason = gimbal_test_stop_reason;
-    yaw_friction_ff = gimbal_yaw_friction.output;
+    yaw_friction_ff = 0.0f; /* 已移除外部摩擦前馈，列保留以兼容上位机 */
     gyro_x = gimbal.feedback.gyro.x;
     gyro_y = gimbal.feedback.gyro.y;
     gyro_z = gimbal.feedback.gyro.z;
@@ -1015,8 +781,11 @@ void Task_Info(void *argument) {
     accl_z = gimbal.feedback.accl.z;
     roll_fb = gimbal.feedback.eulr.imu.rol;
     bullet_speed_mps = 0.0f; /* 本固件没有弹速测量来源。 */
-    can_tx_last_success_tick = gimbal_can_tx_health.last_success_tick;
-    can_tx_failure_count = gimbal_can_tx_health.failure_count;
+    const uint8_t tx_axis =
+        CAN_GimbalWorstTxAxis(osKernelGetTickCount(), gimbal_ladrc_pit_enable);
+    can_tx_last_success_tick = gimbal_can_tx_health[tx_axis].last_success_tick;
+    can_tx_failure_count = gimbal_can_tx_health[CAN_MOTOR_GIMBAL_YAW].failure_count +
+                          gimbal_can_tx_health[CAN_MOTOR_GIMBAL_PIT].failure_count;
     yaw_current_mismatch_count =
         gimbal_actuator_mismatch_count[GIMBAL_ACTR_YAW_IDX];
     pit_current_mismatch_count =
@@ -1066,14 +835,14 @@ void Task_Info(void *argument) {
         FireWater_Safe(pid_angle_err * M_RAD2DEG_MULT),
         FireWater_Safe(yaw_rate_sp * M_RAD2DEG_MULT),
         FireWater_Safe(yaw_rate_err * M_RAD2DEG_MULT), FireWater_Safe(yaw_out),
-        Angle_Degrees360(yaw_encoder), (unsigned int)pitch_protect,
+        Angle_Degrees360(yaw_encoder), 0U, /* 第 10 列保留。 */
         (unsigned int)mode, (unsigned int)enable,
         FireWater_Safe(pit_sp_degrees), FireWater_Safe(pit_fb_degrees),
         FireWater_Safe(pit_rate * M_RAD2DEG_MULT), pit_angle_error,
         FireWater_Safe(pit_ctrl_angle_err * M_RAD2DEG_MULT),
         FireWater_Safe(pit_rate_sp * M_RAD2DEG_MULT),
         FireWater_Safe(pit_rate_err * M_RAD2DEG_MULT), FireWater_Safe(pit_out),
-        Angle_Degrees360(pit_encoder),
+        0.0, /* 第 21 列保留。 */
         (unsigned int)gimbal_ladrc_pit_enable,
         (unsigned int)gimbal_target_input.pitch_valid,
         FireWater_Safe(pit_control_target * M_RAD2DEG_MULT),

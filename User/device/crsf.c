@@ -96,6 +96,7 @@ static void CRSF_CopyToCommand(const CRSF_t *crsf, CMD_RC_t *rc) {
    * while armed makes the current command layer enable the gimbal but retain
    * SHOOT_MODE_SAFE. */
   rc->sw_r = CRSF_ChannelToArmSwitch(crsf->channel[4]);
+  rc->sw_chassis_follow = CRSF_ChannelToSwitch(crsf->channel[6]);
   rc->sw_l = CRSF_ChannelToSwitch(crsf->channel[7]);
   /* ch_res 保持为零，底盘旋转使用固定速度，不依赖 CH10。 */
 }
@@ -229,4 +230,5 @@ void CRSF_HandleOffline(CMD_RC_t *rc) {
   memset(rc, 0, sizeof(*rc));
   rc->sw_l = CMD_SW_ERR;
   rc->sw_r = CMD_SW_ERR;
+  rc->sw_chassis_follow = CMD_SW_ERR;
 }

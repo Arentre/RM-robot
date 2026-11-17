@@ -18,6 +18,16 @@ _Static_assert(sizeof(Config_t) == 100U, "Flash config record size changed");
 
 #define CONFIG_BASE_ADDRESS (ADDR_FLASH_SECTOR_11)
 
+/*
+ * 云台机械零点：编码器在“云台正前方 / 俯仰水平”姿态下的读数，单位为度
+ * 取值与 Infantry_Robot-ELRS 工程 User/module/config.c 的 zero_encoder_deg 一致，
+ * 即用户确认姿态下的编码器实测值；yaw 用于底盘跟随和云台方向换算
+ * 编码器读数已先按电机安装方向翻正，因此这里始终按关节正方向填写
+ * 更换云台装配或重新压装编码器后必须重新测量，不能沿用旧值
+ */
+const float gimbal_mech_zero_yaw_deg = 11.42578125f;
+const float gimbal_mech_zero_pit_deg = 295.4443359375f;
+
 /**
  * \brief 从Flash读取配置信息
  *

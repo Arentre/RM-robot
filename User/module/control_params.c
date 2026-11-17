@@ -1,6 +1,6 @@
 #include "module/control_params.h"
 
-/* 集中维护 PID、LADRC 和前馈默认参数。 */
+/* 集中维护 PID 和 LADRC 默认参数。 */
 
 /* PID 的输出为归一化指令，电机转速单位为 RPM，角度单位为弧度。
  * Flash 可能选用英雄车配置，因此保留相应参数。 */
@@ -11,14 +11,8 @@
 
 #define TUNE_CHASSIS_WHEEL PID_PARAMS(0.01f / CHASSIS_M3508_GEAR_RATIO, 1.0f, 0.0f, 0.0f, 20.0f, 4.0f / CAN_M3508_MAX_ABS_CUR, 20.0f, -1.0f)
 #define TUNE_CHASSIS_FOLLOW PID_PARAMS(0.5f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, -1.0f, M_2PI)
-#define TUNE_GIMBAL_YAW_OMEGA PID_PARAMS(0.05f, 1.0f, 0.0f, 0.0f, 0.0f, 0.15f, -1.0f, -1.0f)
-#define TUNE_GIMBAL_YAW_ANGLE PID_PARAMS(2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.0f, -1.0f, M_2PI)
-#define TUNE_GIMBAL_PIT_OMEGA PID_PARAMS(0.05f, 1.0f, 0.0f, 0.0f, 0.0f, 0.10f, -1.0f, -1.0f)
-#define TUNE_GIMBAL_PIT_ANGLE PID_PARAMS(2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, -1.0f, M_2PI)
 #define TUNE_FRICTION_SPEED PID_PARAMS(0.001f, 1.0f, 0.2f, 0.01f, 0.5f, 0.5f, -1.0f, 0.0f)
 #define TUNE_FEEDER_ANGLE PID_PARAMS(12.0f, 1.0f, 0.0f, 0.0450000018f, 1.0f, 1.0f, -1.0f, M_2PI)
-#define TUNE_GIMBAL_PIT_OMEGA_HERO PID_PARAMS(0.03f, 1.0f, 0.0f, 0.0f, 0.0f, 0.10f, -1.0f, -1.0f)
-#define TUNE_GIMBAL_PIT_ANGLE_HERO PID_PARAMS(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, -1.0f, M_2PI)
 #define TUNE_FEEDER_ANGLE_HERO PID_PARAMS(10.0f, 1.0f, 0.0f, 0.032f, 1.0f, 1.0f, -1.0f, M_2PI)
 
 /* clang-format off */
@@ -48,20 +42,6 @@ static const Config_RobotParam_t param_default = {
   }, /* 底盘参数 */
 
   .gimbal = { /* 云台模块参数 */
-    .pid = {
-      [GIMBAL_PID_YAW_OMEGA_IDX] = TUNE_GIMBAL_YAW_OMEGA,
-      [GIMBAL_PID_YAW_ANGLE_IDX] = TUNE_GIMBAL_YAW_ANGLE,
-      [GIMBAL_PID_PIT_OMEGA_IDX] = TUNE_GIMBAL_PIT_OMEGA,
-      [GIMBAL_PID_PIT_ANGLE_IDX] = TUNE_GIMBAL_PIT_ANGLE,
-    }, /* 控制环参数 */
-
-    .pitch_travel_rad = 1.05f,
-
-    .low_pass_cutoff_freq = {
-      .out = -1.0f,
-      .gyro = 1000.0f,
-    },
-
     .reverse = {
       .yaw = false,
       .pit = false,
@@ -94,7 +74,8 @@ static const Config_RobotParam_t param_default = {
 
   .can = {
     .chassis = BSP_CAN_1,
-    .gimbal = BSP_CAN_2,
+    .gimbal_yaw = BSP_CAN_1,
+    .gimbal_pitch = BSP_CAN_2,
     .shoot = BSP_CAN_2,
     }, /* 总线配置 */
 }; /* 默认机器人参数 */
@@ -120,20 +101,6 @@ static const Config_RobotParam_t param_hero = {
   }, /* 底盘参数 */
 
   .gimbal = { /* 云台模块参数 */
-    .pid = {
-      [GIMBAL_PID_YAW_OMEGA_IDX] = TUNE_GIMBAL_YAW_OMEGA,
-      [GIMBAL_PID_YAW_ANGLE_IDX] = TUNE_GIMBAL_YAW_ANGLE,
-      [GIMBAL_PID_PIT_OMEGA_IDX] = TUNE_GIMBAL_PIT_OMEGA_HERO,
-      [GIMBAL_PID_PIT_ANGLE_IDX] = TUNE_GIMBAL_PIT_ANGLE_HERO,
-    }, /* 控制环参数 */
-
-		.pitch_travel_rad = 1.07685447f,
-
-    .low_pass_cutoff_freq = {
-      .out = -1.0f,
-      .gyro = 1000.0f,
-    },
-
     .reverse = {
       .yaw = true,
       .pit = false,
@@ -166,7 +133,8 @@ static const Config_RobotParam_t param_hero = {
 
   .can = {
     .chassis = BSP_CAN_1,
-    .gimbal = BSP_CAN_2,
+    .gimbal_yaw = BSP_CAN_1,
+    .gimbal_pitch = BSP_CAN_2,
     .shoot = BSP_CAN_2,
     }, /* 总线配置 */
 }; /* 英雄机器人参数 */
@@ -242,51 +210,23 @@ const Config_PilotCfgMap_t pilot_cfg_map[] = {
     {NULL, NULL},
 };
 
-/* 默认使用 LADRC；Yaw 可回退到 PID，关闭 Pitch LADRC 后 Pitch 无输出。 */
+/* 两轴默认使能；关闭对应轴后该轴保持零输出，便于单轴台架试验。 */
 volatile uint8_t gimbal_ladrc_yaw_enable = 1U;
 volatile uint8_t gimbal_ladrc_pit_enable = 1U;
-/* 仅在运行时调整 Pitch 输出滤波，默认旁路。 */
-volatile float gimbal_pitch_output_filter_hz = 0.0f;
+/* 摇杆角速度作为微分项参考，默认启用；关闭后按零前馈处理。 */
+volatile uint8_t gimbal_stick_ff_enable = 1U;
 
-/* 这些增益来自轻载台架，装车后应重新辨识 b0。装车配置允许使用归一化指令的全量程。 */
+/*
+ * 二阶 LADRC 默认参数：
+ * - Yaw 的 b0=182.5 来自上下扫频辨识，对应转动惯量约 0.0122 kg·m²
+ * - Pitch 的 b0=278 由 0.008 kg·m² 估算，装车后必须用 identify_gimbal_physical 重测
+ * - wc 为控制器带宽，w0 取 4 倍 wc；500 Hz 下 w0*T=0.16，满足离散稳定性
+ * - out_limit=0.5 约对应 1.5 A；1.0 为 GM6020 峰值 3 A，只允许短时使用
+ */
 volatile LADRC_Params_t gimbal_ladrc_yaw_param = {
-    .r = 10.0f, .b0 = 500.0f, .wc = 12.0f, .w0 = 40.0f,
-    .out_limit = GIMBAL_NORMALIZED_OUTPUT_MAX,
-    .deadband_rad = 0.00872665f}; /* 0.5° */
+    .b0 = 182.5f, .wc = 20.0f, .w0 = 80.0f, .out_limit = 0.5f};
 volatile LADRC_Params_t gimbal_ladrc_pit_param = {
-    .r = 13.0f, .b0 = 550.0f, .wc = 7.0f, .w0 = 22.0f,
-    .out_limit = GIMBAL_NORMALIZED_OUTPUT_MAX,
-    .deadband_rad = 0.00872665f}; /* 0.5° */
-/* 低速起动附加助力，设为 0 时关闭对应轴。 */
-volatile float gimbal_yaw_breakaway_max = 0.065f;
-volatile float gimbal_pitch_breakaway_max = 0.075f;
-volatile uint8_t gimbal_yaw_dither_enable = 0U;
-volatile float gimbal_yaw_dither_amplitude = 0.008f;
-volatile float gimbal_yaw_dither_frequency_hz = 25.0f;
-volatile float gimbal_yaw_dither_output = 0.0f;
-
-/* 摩擦和重力前馈的默认参数。 */
-volatile GimbalFrictionComp_t gimbal_yaw_friction = {
-    .enable = 1U,
-    .static_output = 0.060f,
-    .coulomb_output = 0.025f,
-    .deadband_rad = 0.00349066f,
-    .transition_rad_s = 0.08726646f,
-    .slew_per_s = 0.20f,
-    .output = 0.0f};
-
-volatile GimbalFrictionComp_t gimbal_pitch_friction = {
-    .enable = 1U,
-    .static_output = 0.070f,
-    .coulomb_output = 0.025f,
-    .deadband_rad = 0.00523599f,
-    .transition_rad_s = 0.08726646f,
-    .slew_per_s = 0.20f,
-    .output = 0.0f};
-
-/* 在装配完成的 Pitch 机构上辨识补偿方向和幅值之前，保持重力补偿关闭。 */
-volatile GimbalGravityComp_t gimbal_pitch_gravity = {
-    .enable = 0U, .amplitude = 0.0f, .phase_rad = 0.0f, .output = 0.0f};
+    .b0 = 278.0f, .wc = 12.0f, .w0 = 48.0f, .out_limit = 0.5f};
 
 /* BMI088 加热控制参数。 */
 const KPID_Params_t imu_temp_ctrl_pid_param = {

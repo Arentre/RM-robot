@@ -9,6 +9,7 @@
 
 static CAN_HandleTypeDef handles[2];
 static uint8_t transmitted[8];
+static CAN_HandleTypeDef *transmitted_bus;
 static CAN_TxHeaderTypeDef transmitted_header;
 uint32_t osKernelGetTickCount(void) { return 999U; }
 osThreadId_t osThreadGetId(void) { return (void *)1; }
@@ -37,12 +38,13 @@ HAL_StatusTypeDef HAL_CAN_ActivateNotification(CAN_HandleTypeDef *h, uint32_t f)
 }
 HAL_StatusTypeDef HAL_CAN_AddTxMessage(CAN_HandleTypeDef *h,
     CAN_TxHeaderTypeDef *header, uint8_t *data, uint32_t *mailbox) {
-  (void)h; *mailbox = 1U; transmitted_header = *header;
+  transmitted_bus = h; *mailbox = 1U; transmitted_header = *header;
   memcpy(transmitted, data, sizeof(transmitted)); return HAL_OK;
 }
 
 int main(void) {
-  const CAN_Params_t params = {.gimbal = BSP_CAN_2};
+  const CAN_Params_t params = {
+      .gimbal_yaw = BSP_CAN_1, .gimbal_pitch = BSP_CAN_2};
   CAN_t feedback = {0};
   feedback.param = &params;
   CAN_RawRx_t frame = {0};
@@ -55,32 +57,52 @@ int main(void) {
   assert(CAN_StoreMsg(&feedback, &frame) == DEVICE_OK);
   assert(feedback.gimbal_feedback_count[1] == 1U);
   assert(feedback.gimbal_feedback_tick[1] == 100U);
-  const CAN_MotorFeedback_t good = feedback.motor.gimbal.as_array[1];
+  assert(feedback.motor.gimbal.named.pit.rotor_angle == 0.0f);
 
-  /* 注入损坏数据，验证旧反馈不会被误判为新采样。 */
+  /* Pitch 角度字无效时，仍更新用于保护的电流、温度和反馈时戳。 */
   frame.receive_tick = 200U;
-  memset(frame.rx_data, 0xff, sizeof(frame.rx_data));
+  frame.rx_data[0] = 0xffU;
+  frame.rx_data[1] = 0xffU;
+  frame.rx_data[4] = 0x20U;
+  frame.rx_data[6] = 43U;
+  assert(CAN_StoreMsg(&feedback, &frame) == DEVICE_OK);
+  assert(feedback.gimbal_invalid_feedback_count[1] == 0U);
+  assert(feedback.gimbal_feedback_count[1] == 2U);
+  assert(feedback.gimbal_feedback_tick[1] == 200U);
+  assert(feedback.motor.gimbal.named.pit.rotor_angle == 0.0f);
+  assert(feedback.motor.gimbal.named.pit.torque_current == 1.5f);
+  assert(feedback.motor.gimbal.named.pit.temp == 43.0f);
+
+  /* CAN1 的 ID6 和 CAN2 的 ID5 都不能刷新云台反馈。 */
+  frame.bus = BSP_CAN_1;
+  frame.receive_tick = 300U;
   assert(CAN_StoreMsg(&feedback, &frame) == DEVICE_ERR);
-  assert(feedback.gimbal_invalid_feedback_count[1] == 1U);
-  assert(feedback.gimbal_feedback_count[1] == 1U);
-  assert(feedback.gimbal_feedback_tick[1] == 100U);
-  assert(memcmp(&good, &feedback.motor.gimbal.as_array[1], sizeof(good)) == 0);
-  frame.rx_data[0] = 0x20U; frame.rx_data[1] = 0U; /* 8192 超出范围。 */
+  assert(feedback.gimbal_feedback_count[0] == 0U);
+  assert(feedback.gimbal_feedback_tick[1] == 200U);
+  frame.bus = BSP_CAN_2;
+  frame.rx_header.StdId = CAN_GM6020_YAW_ID;
   assert(CAN_StoreMsg(&feedback, &frame) == DEVICE_ERR);
-  frame.rx_data[0] = 0x1fU; frame.rx_data[1] = 0xffU; /* 8191 有效。 */
+  assert(feedback.gimbal_feedback_count[0] == 0U);
   frame.bus = BSP_CAN_1;
   assert(CAN_StoreMsg(&feedback, &frame) == DEVICE_ERR);
-  assert(feedback.gimbal_feedback_tick[1] == 100U);
-  frame.bus = BSP_CAN_2;
+  assert(feedback.gimbal_invalid_feedback_count[0] == 1U);
+  assert(feedback.gimbal_feedback_tick[0] == 0U);
+  frame.rx_data[0] = 0x1fU;
   assert(CAN_StoreMsg(&feedback, &frame) == DEVICE_OK);
+  assert(feedback.gimbal_feedback_tick[0] == 300U);
   assert(feedback.gimbal_feedback_tick[1] == 200U);
-  assert(feedback.gimbal_feedback_count[0] == 0U);
 
   CAN_Output_t output = {0};
   output.gimbal.named.yaw = -1.0f; output.gimbal.named.pit = 1.0f;
   assert(CAN_Motor_Control(CAN_MOTOR_GROUT_GIMBAL1, &output, &feedback) == DEVICE_OK);
   assert(transmitted_header.StdId == 0x2feU);
   assert(transmitted[0] == 0xc0U && transmitted[1] == 0U);
+  assert(transmitted_bus == BSP_CAN_GetHandle(BSP_CAN_1));
+  assert(transmitted[2] == 0U && transmitted[3] == 0U);
+  assert(CAN_Motor_Control(CAN_MOTOR_GROUT_GIMBAL2, &output, &feedback) == DEVICE_OK);
+  assert(transmitted_bus == BSP_CAN_GetHandle(BSP_CAN_2));
+  assert(transmitted_header.StdId == 0x2feU);
+  assert(transmitted[0] == 0U && transmitted[1] == 0U);
   assert(transmitted[2] == 0x40U && transmitted[3] == 0U);
 
   const float corrupt[] = {NAN, INFINITY, -INFINITY, 1.001f, -1.001f, 1.0e30f};
@@ -89,6 +111,8 @@ int main(void) {
       output.gimbal.named.yaw = 0.2f; output.gimbal.named.pit = -0.2f;
       output.gimbal.as_array[axis] = corrupt[i];
       assert(CAN_Motor_Control(CAN_MOTOR_GROUT_GIMBAL1, &output, &feedback) == DEVICE_OK);
+      for (unsigned b = 0; b < 8; b++) assert(transmitted[b] == 0U);
+      assert(CAN_Motor_Control(CAN_MOTOR_GROUT_GIMBAL2, &output, &feedback) == DEVICE_OK);
       for (unsigned b = 0; b < 8; b++) assert(transmitted[b] == 0U);
     }
   }

@@ -18,6 +18,10 @@ extern "C" {
 #include "module/gimbal.h"
 #include "module/shoot.h"
 
+/* 云台机械零点，单位为度，取值与 ELRS 工程一致，说明见 config.c */
+extern const float gimbal_mech_zero_yaw_deg;
+extern const float gimbal_mech_zero_pit_deg;
+
 /* 机器人参数，保存后不会变化 */
 typedef struct {
   CMD_RobotModel_t model;   /* 型号 */
@@ -46,7 +50,7 @@ typedef struct {
   } cali; /* 校准 */
 
   AHRS_Eulr_t mech_zero; /* 机械零点 */
-  float gimbal_limit;    /* 云台pitch轴软件限位最高点 */
+  float gimbal_limit;    /* 旧配置保留字段，方向限位使用 IMU 角。 */
 
 } Config_t;
 

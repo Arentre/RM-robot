@@ -16,8 +16,6 @@
 
 /* Private typedef ---------------------------------------------------------- */
 /* Private define ----------------------------------------------------------- */
-#define GIMBAL_MECH_ZERO_YAW_RAD (180.0f * M_DEG2RAD_MULT)
-#define GIMBAL_MECH_ZERO_PIT_RAD (240.0f * M_DEG2RAD_MULT)
 /* Private macro ------------------------------------------------------------ */
 /* Private variables -------------------------------------------------------- */
 /* Private function --------------------------------------------------------- */
@@ -32,9 +30,9 @@ void Task_Init(void *argument) {
   (void)argument; /* 未使用argument，消除警告 */
 
   Config_Get(&task_runtime.cfg); /* 获取机器人配置 */
-  /* Fixed mechanical encoder zeros for this chassis/gimbal assembly. */
-  task_runtime.cfg.mech_zero.yaw = GIMBAL_MECH_ZERO_YAW_RAD;
-  task_runtime.cfg.mech_zero.pit = GIMBAL_MECH_ZERO_PIT_RAD;
+  /* 机械零点固定为装配实测值，与 ELRS 工程一致，定义见 module/config.c。 */
+  task_runtime.cfg.mech_zero.yaw = gimbal_mech_zero_yaw_deg * M_DEG2RAD_MULT;
+  task_runtime.cfg.mech_zero.pit = gimbal_mech_zero_pit_deg * M_DEG2RAD_MULT;
 
   osKernelLock();
   /* Active tasks; shoot remains disabled until its RC mapping is configured. */

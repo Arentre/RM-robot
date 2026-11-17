@@ -62,6 +62,7 @@ static uint16_t gyro_overrate_count;
 #define GIMBAL_CURRENT_STARTUP_GRACE_MS (500U)
 #define GIMBAL_GYRO_OVERRATE_TIME_MS (10U)
 #define GIMBAL_REMOTE_TIMEOUT_MS (150U)
+#define GIMBAL_STICK_FF_TIMEOUT_MS (50U)
 
 /* 私有函数 */
 static void Gimbal_TargetCopyLocked(GimbalTargetInput_t *target) {
@@ -122,8 +123,9 @@ static uint8_t Gimbal_GyroRateUnsafe(const AHRS_Gyro_t *gyro) {
 
 static void Gimbal_UpdateLinkStatus(uint32_t now) {
   const uint32_t freq = osKernelGetTickFreq();
-  gimbal_protection_status.tx_age_ms =
-      GimbalSafety_AgeMs(now, gimbal_can_tx_health.last_success_tick, freq);
+  const uint8_t tx_axis = CAN_GimbalWorstTxAxis(now, gimbal_ladrc_pit_enable);
+  gimbal_protection_status.tx_age_ms = GimbalSafety_AgeMs(
+      now, gimbal_can_tx_health[tx_axis].last_success_tick, freq);
   for (uint8_t i = 0U; i < GIMBAL_ACTR_NUM; i++) {
     gimbal_protection_status.feedback_count[i] = can.gimbal_feedback_count[i];
     gimbal_protection_status.feedback_age_ms[i] =
@@ -151,7 +153,8 @@ static uint8_t Gimbal_CANRxUnsafe(void) {
 static uint8_t Gimbal_CANTxUnsafe(uint32_t now) {
   const uint32_t timeout_ticks =
       (GIMBAL_CAN_TX_TIMEOUT_MS * osKernelGetTickFreq() + 999U) / 1000U;
-  return (uint32_t)(now - gimbal_can_tx_health.last_success_tick) >
+  const uint8_t tx_axis = CAN_GimbalWorstTxAxis(now, gimbal_ladrc_pit_enable);
+  return (uint32_t)(now - gimbal_can_tx_health[tx_axis].last_success_tick) >
          timeout_ticks;
 }
 
@@ -210,9 +213,11 @@ static void Gimbal_TripLocked(uint8_t reason, uint32_t now) {
   gimbal_fault_snapshot.reason = reason;
   gimbal_fault_snapshot.tick = now;
   gimbal_fault_snapshot.link = gimbal_protection_status;
-  gimbal_fault_snapshot.can_esr = gimbal_can_tx_health.bus_esr;
-  gimbal_fault_snapshot.can_tsr = gimbal_can_tx_health.tx_status_register;
-  gimbal_fault_snapshot.output_age_ms = gimbal_can_tx_health.output_age_ms;
+  const GimbalCANTxHealth_t *tx =
+      &gimbal_can_tx_health[CAN_GimbalWorstTxAxis(now, gimbal_ladrc_pit_enable)];
+  gimbal_fault_snapshot.can_esr = tx->bus_esr;
+  gimbal_fault_snapshot.can_tsr = tx->tx_status_register;
+  gimbal_fault_snapshot.output_age_ms = gimbal_can_output_age_ms;
   gimbal_fault_snapshot.imu_io_error_count = gimbal_imu_io_error_count;
   gimbal_fault_snapshot.invalid_output_count = can.gimbal_invalid_output_count;
   gimbal_fault_snapshot.pitch_control_enabled = gimbal_ladrc_pit_enable;
@@ -236,6 +241,7 @@ static void Gimbal_TripLocked(uint8_t reason, uint32_t now) {
   Gimbal_TargetDisableLocked();
   gimbal_cmd.mode = GIMBAL_MODE_RELAX;
   AHRS_ResetEulr(&gimbal_cmd.delta_eulr);
+  gimbal_cmd.stick_rate_valid = false;
   Gimbal_ActuatorGuardReset();
 }
 
@@ -251,8 +257,8 @@ void Task_CtrlGimbal(void *argument) {
 
   const uint32_t delay_tick = osKernelGetTickFreq() / TASK_FREQ_CTRL_GIMBAL;
   /* 初始化云台 */
-  Gimbal_Init(&gimbal, &(task_runtime.cfg.robot_param->gimbal),
-              task_runtime.cfg.gimbal_limit, (float)TASK_FREQ_CTRL_GIMBAL);
+  Gimbal_Init(&gimbal, &task_runtime.cfg.robot_param->gimbal,
+              (float)TASK_FREQ_CTRL_GIMBAL);
 
   /* 不启动Task_Command时，上电先保持放松模式。 */
   gimbal_cmd.mode = GIMBAL_MODE_RELAX;
@@ -357,6 +363,8 @@ void Task_CtrlGimbal(void *argument) {
       gimbal_cmd.mode =
           enable != 0U ? GIMBAL_MODE_ABSOLUTE : GIMBAL_MODE_RELAX;
       AHRS_ResetEulr(&gimbal_cmd.delta_eulr);
+      gimbal_cmd.stick_rate_valid = false;
+      remote_gimbal_cmd.stick_rate_valid = false;
     } else {
       const uint32_t remote_timeout_tick =
           (GIMBAL_REMOTE_TIMEOUT_MS * osKernelGetTickFreq() + 999U) / 1000U;
@@ -369,6 +377,10 @@ void Task_CtrlGimbal(void *argument) {
       }
       gimbal_cmd = remote_gimbal_cmd;
       AHRS_ResetEulr(&remote_gimbal_cmd.delta_eulr);
+      /* 遥控帧之间保持速度；短时断帧先撤掉速度前馈，再由原超时保护判断失联。 */
+      if (GimbalSafety_AgeMs(control_now, remote_gimbal_update_tick,
+                             osKernelGetTickFreq()) > GIMBAL_STICK_FF_TIMEOUT_MS)
+        AHRS_ResetEulr(&gimbal_cmd.stick_rate_rad_s);
       enable = gimbal_cmd.mode == GIMBAL_MODE_ABSOLUTE &&
                        remote_gimbal_fault_latched == 0U
                    ? 1U
@@ -410,6 +422,9 @@ void Task_CtrlGimbal(void *argument) {
       else if (stop_reason == GIMBAL_TEST_STOP_NONE &&
                (!isfinite(gimbal_cmd.delta_eulr.yaw) ||
                 !isfinite(gimbal_cmd.delta_eulr.pit) ||
+                (gimbal_cmd.stick_rate_valid &&
+                 (!isfinite(gimbal_cmd.stick_rate_rad_s.yaw) ||
+                  !isfinite(gimbal_cmd.stick_rate_rad_s.pit))) ||
                 fabsf(gimbal_cmd.delta_eulr.yaw) > 0.25f ||
                 fabsf(gimbal_cmd.delta_eulr.pit) > 0.15f ||
                 (gimbal.mode == GIMBAL_MODE_ABSOLUTE &&
@@ -417,11 +432,12 @@ void Task_CtrlGimbal(void *argument) {
                   !isfinite(gimbal.setpoint.eulr.pit)))))
         stop_reason = GIMBAL_TEST_STOP_INVALID_TARGET;
       else if (stop_reason == GIMBAL_TEST_STOP_NONE &&
-               (gimbal_can_tx_health.bus_esr & CAN_ESR_BOFF) != 0U)
+               gimbal_can_tx_health[CAN_GimbalWorstTxAxis(
+                    control_now, gimbal_ladrc_pit_enable)].bus_blocked != 0U)
         stop_reason = GIMBAL_TEST_STOP_CAN_BUS_OFF;
       else if (stop_reason == GIMBAL_TEST_STOP_NONE &&
                gimbal.mode == GIMBAL_MODE_ABSOLUTE &&
-               gimbal_can_tx_health.output_age_ms > 50U)
+               gimbal_can_output_age_ms > 50U)
         stop_reason = GIMBAL_TEST_STOP_CONTROL_TIMEOUT;
       else if (stop_reason == GIMBAL_TEST_STOP_NONE &&
                Gimbal_CANTxUnsafe(control_now) != 0U)
@@ -435,10 +451,6 @@ void Task_CtrlGimbal(void *argument) {
       else if (stop_reason == GIMBAL_TEST_STOP_NONE &&
                Gimbal_GyroRateUnsafe(&gimbal.feedback.gyro) != 0U)
         stop_reason = GIMBAL_TEST_STOP_RATE;
-      else if (stop_reason == GIMBAL_TEST_STOP_NONE &&
-               fabsf(gimbal.feedback.eulr.imu.pit) >
-                   GIMBAL_PITCH_FAULT_LIMIT_RAD)
-        stop_reason = GIMBAL_TEST_STOP_PITCH_PROTECT;
 
       float elapsed = 0.0f;
       if (serial_control_active != 0U && target.trajectory_active != 0U) {
@@ -485,14 +497,17 @@ void Task_CtrlGimbal(void *argument) {
         gimbal.setpoint.eulr.pit = pitch_target;
       }
     }
-    Gimbal_Control(&gimbal, &gimbal_cmd, control_now);
+    const CAN_GimbalOutput_t previous_output = {.named = {
+        .yaw = gimbal_can_tx_health[CAN_MOTOR_GIMBAL_YAW].last_enqueued_output,
+        .pit = gimbal_can_tx_health[CAN_MOTOR_GIMBAL_PIT].last_enqueued_output}};
+    Gimbal_Control(&gimbal, &gimbal_cmd, control_now, previous_output);
     if (enable != 0U &&
         (!GimbalSafety_OutputValid(gimbal.out[GIMBAL_ACTR_YAW_IDX],
                                     gimbal.out[GIMBAL_ACTR_PIT_IDX]) ||
          !isfinite(gimbal.setpoint.eulr.yaw) ||
          !isfinite(gimbal.setpoint.eulr.pit))) {
       Gimbal_TripLocked(GIMBAL_TEST_STOP_INVALID_OUTPUT, control_now);
-      Gimbal_Control(&gimbal, &gimbal_cmd, control_now);
+      Gimbal_Control(&gimbal, &gimbal_cmd, control_now, previous_output);
       enable = 0U;
     }
     if (enable == 0U) {

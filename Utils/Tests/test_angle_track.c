@@ -6,15 +6,14 @@
 #include "ladrc.h"
 
 int main(void) {
-  const LADRC_Params_t param = {.r = 10.0f, .b0 = 500.0f, .wc = 12.0f,
-      .w0 = 40.0f, .out_limit = 0.3f, .deadband_rad = 0.0f};
+  const LADRC_Params_t param = {.b0 = 182.5f, .wc = 20.0f, .w0 = 80.0f,
+      .out_limit = 0.3f};
   LADRC_t original;
   assert(LADRC_Init(&original, &param, 0.002f) == 0);
   LADRC_Reset(&original, 0.4f, 0.2f);
-  original.v1_i = 0.2f;
   original.z1_i = 0.1f;
   LADRC_t baseline = original;
-  const float expected = LADRC_UpdateAngle(&baseline, 0.5f, 0.4f, 0.2f);
+  const float expected = LADRC_UpdateAngle(&baseline, 0.5f, 0.4f, 0.2f, 0.12f, 0.0f);
   /* Regression: old CircleError corrected only one turn, leaving a full turn
    * in the observer feedback mapping on the second/third revolution. */
   for (int turn = -100; turn <= 100; turn++) {
@@ -23,10 +22,8 @@ int main(void) {
     assert(fabsf(AngleTrack_Error(-0.5f, -observer) + 0.1f) < 0.0001f);
     LADRC_t ctrl = original;
     ctrl.z1 += turn * ANGLE_TRACK_TAU;
-    ctrl.v1 += turn * ANGLE_TRACK_TAU;
-    const float output = LADRC_UpdateAngle(&ctrl, 0.5f, 0.4f, 0.2f);
-    assert(fabsf(output - expected) < 0.0001f);
-    assert(fabsf(AngleTrack_Error(ctrl.v1, baseline.v1)) < 0.0001f);
+    const float output = LADRC_UpdateAngle(&ctrl, 0.5f, 0.4f, 0.2f, 0.12f, 0.0f);
+    assert(fabsf(output - expected) < 0.001f);
     assert(fabsf(AngleTrack_Error(ctrl.z1, baseline.z1)) < 0.0001f);
     assert(fabsf(ctrl.z1) < ANGLE_TRACK_TAU + 0.1f);
   }

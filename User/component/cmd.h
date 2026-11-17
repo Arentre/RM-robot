@@ -73,7 +73,9 @@ typedef struct {
 /* 云台控制命令 */
 typedef struct {
   CMD_GimbalMode_t mode;  /* 云台运行模式 */
-  AHRS_Eulr_t delta_eulr; /* 欧拉角变化角度 */
+  AHRS_Eulr_t delta_eulr; /* 仅消费一次的欧拉角增量，单位为弧度 */
+  AHRS_Eulr_t stick_rate_rad_s; /* 摇杆速度在两帧之间保持，方向与增量一致 */
+  bool stick_rate_valid; /* 仅遥控命令置真，串口和自瞄不使用摇杆前馈 */
 } CMD_GimbalCmd_t;
 
 /* 射击控制命令 */
@@ -214,6 +216,7 @@ typedef struct {
 
   CMD_SwitchPos_t sw_r; /* 右侧拨杆位置 */
   CMD_SwitchPos_t sw_l; /* 左侧拨杆位置 */
+  CMD_SwitchPos_t sw_chassis_follow; /* CRSF CH7，只有中位启用底盘跟随。 */
 
   struct {
     int16_t x;

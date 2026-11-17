@@ -172,13 +172,7 @@ end
     end
 
     function applyConfig(c)
-        if isfield(c,'OutputFilterHz'), command(sprintf('PFILTER=%.6g',c.OutputFilterHz)); end
-        if isfield(c,'Ladrc'), command(sprintf('PPARAM=%.6g,%.6g,%.6g,%.6g,%.6g',c.Ladrc)); end
-        if isfield(c,'Deadband'), command(sprintf('PDEAD=%.6g',c.Deadband)); end
-        if isfield(c,'Friction'), command(sprintf('PFFPARAM=%.6g,%.6g,%.6g,%.6g,%.6g',c.Friction)); end
-        if isfield(c,'FrictionEnable'), command(sprintf('PFF=%d',c.FrictionEnable)); end
-        if isfield(c,'Gravity'), command(sprintf('PGRAVPARAM=%.6g,%.6g',c.Gravity)); end
-        if isfield(c,'GravityEnable'), command(sprintf('PGRAV=%d',c.GravityEnable)); end
+        if isfield(c,'Ladrc'), command(sprintf('PPARAM=%.6g,%.6g,%.6g,%.6g',c.Ladrc)); end
     end
 
 end
@@ -194,13 +188,7 @@ end
 
 function c = stateConfig(text)
 c = struct();
-v = vectorField(text,'pp',5); if ~isempty(v), c.Ladrc=v; end
-v = vectorField(text,'pff',6);
-if ~isempty(v), c.FrictionEnable=v(1); c.Friction=v(2:6); end
-v = vectorField(text,'pgrav',3);
-if ~isempty(v), c.GravityEnable=v(1); c.Gravity=v(2:3); end
-v = vectorField(text,'pdead',1); if ~isempty(v), c.Deadband=v; end
-v = vectorField(text,'pfilter',1); if ~isempty(v), c.OutputFilterHz=v; end
+v = vectorField(text,'pp',4); if ~isempty(v), c.Ladrc=v; end
 end
 
 function v = vectorField(text,name,count)

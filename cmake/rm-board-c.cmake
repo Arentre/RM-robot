@@ -29,7 +29,6 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/component/mixer.c
     User/component/pid.c
     User/component/ladrc.c
-    User/component/gimbal_ff.c
     User/component/user_math.c
     User/device/bmi088.c
     User/device/can.c

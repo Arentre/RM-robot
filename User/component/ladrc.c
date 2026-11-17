@@ -5,141 +5,141 @@
 #include <stddef.h>
 #include <string.h>
 
-#define LADRC_DEADBAND_ENTER_RATE_RAD_S 0.03490659f /* 2°/s */
-#define LADRC_DEADBAND_EXIT_RATE_RAD_S 0.05235988f  /* 3°/s */
-#define LADRC_DEADBAND_SETTLE_TIME_S 0.020f
-
-static float LADRC_Limit(float value, float limit) {
-  if (value > limit) return limit;
-  if (value < -limit) return -limit;
-  return value;
-}
-
-float LADRC_UpdateAngle(LADRC_t *ctrl, float reference, float feedback,
-                        float angular_speed) {
-  if (ctrl == NULL) return 0.0f;
-  /* 位置状态一起平移；导数历史是速度，不随角度平移。 */
-  if (fabsf(ctrl->z1) >= ANGLE_TRACK_TAU) {
-    const float offset = truncf(ctrl->z1 / ANGLE_TRACK_TAU) * ANGLE_TRACK_TAU;
-    ctrl->z1 -= offset;
-    ctrl->v1 -= offset;
-  }
-  const float continuous_feedback =
-      ctrl->z1 + AngleTrack_Error(feedback, ctrl->z1);
-  const float continuous_reference =
-      continuous_feedback + AngleTrack_Error(reference, feedback);
-  return LADRC_Update(ctrl, continuous_reference, continuous_feedback,
-                       angular_speed);
-}
-
-int LADRC_Init(LADRC_t *ctrl, const volatile LADRC_Params_t *param, float T) {
-  if (ctrl == NULL || param == NULL) return -1;
-
-  LADRC_Params_t p = {.r = param->r,
-                      .b0 = param->b0,
-                      .wc = param->wc,
-                      .w0 = param->w0,
-                      .out_limit = param->out_limit,
-                      .deadband_rad = param->deadband_rad};
-  if (!isfinite(T) || T <= 0.0f || !isfinite(p.r) || p.r <= 0.0f ||
-      !isfinite(p.b0) || fabsf(p.b0) < 0.000001f ||
-      !isfinite(p.wc) || p.wc <= 0.0f ||
-      !isfinite(p.w0) || p.w0 <= 0.0f ||
-      !isfinite(p.out_limit) || p.out_limit <= 0.0f ||
-      !isfinite(p.deadband_rad) || p.deadband_rad < 0.0f) return -1;
-
-  memset(ctrl, 0, sizeof(*ctrl));
-  ctrl->param = p;
-  ctrl->T = T;
-  ctrl->half_T = T * 0.5f;
-  ctrl->beta1 = 3.0f * p.w0;
-  ctrl->beta2 = 3.0f * p.w0 * p.w0;
-  ctrl->beta3 = p.w0 * p.w0 * p.w0;
-  ctrl->kp = p.wc * p.wc;
-  ctrl->kd = 2.0f * p.wc;
-  return 0;
-}
-
-void LADRC_Reset(LADRC_t *ctrl, float angle, float angular_speed) {
-  if (ctrl == NULL) return;
-  if (!isfinite(angle)) angle = 0.0f;
-  if (!isfinite(angular_speed)) angular_speed = 0.0f;
-
-  ctrl->v1 = ctrl->z1 = angle;
-  ctrl->v2 = ctrl->z2 = angular_speed;
-  ctrl->z3 = 0.0f;
-  ctrl->v1_i = ctrl->v2_i = 0.0f;
-  ctrl->z1_i = ctrl->z2_i = ctrl->z3_i = 0.0f;
-  ctrl->output = 0.0f;
-  ctrl->deadband_settle_time = 0.0f;
-  ctrl->deadband_active = 0U;
-}
-
-float LADRC_Update(LADRC_t *ctrl, float reference, float feedback,
-                   float angular_speed) {
-  if (ctrl == NULL || !isfinite(reference) || !isfinite(feedback)) return 0.0f;
-
-  const float rate_feedback = isfinite(angular_speed) ? angular_speed : ctrl->z2;
-  const float abs_error = fabsf(reference - feedback);
-  const float abs_rate = fabsf(rate_feedback);
-
-  /* 仅在误差和角速度均满足条件时进入到位状态。底盘运动可能使误差反复过零，速度判定让控制器在快速过零时保留制动。 */
-  if (ctrl->param.deadband_rad > 0.0f) {
-    if (ctrl->deadband_active != 0U) {
-      const uint8_t stay_settled =
-          abs_error <= 1.5f * ctrl->param.deadband_rad &&
-          abs_rate <= LADRC_DEADBAND_EXIT_RATE_RAD_S;
-      if (stay_settled != 0U) {
-        LADRC_Reset(ctrl, feedback, 0.0f);
-        ctrl->deadband_active = 1U;
-        return 0.0f;
-      }
-      ctrl->deadband_active = 0U;
-      ctrl->deadband_settle_time = 0.0f;
-    } else if (abs_error <= ctrl->param.deadband_rad &&
-               abs_rate <= LADRC_DEADBAND_ENTER_RATE_RAD_S) {
-      ctrl->deadband_settle_time += ctrl->T;
-      if (ctrl->deadband_settle_time >= LADRC_DEADBAND_SETTLE_TIME_S) {
-        LADRC_Reset(ctrl, feedback, 0.0f);
-        ctrl->deadband_active = 1U;
-        return 0.0f;
-      }
-    } else {
-      ctrl->deadband_settle_time = 0.0f;
+/**
+ * @brief 把输出限制在对称区间内
+ *
+ * @param[in] value 待限幅的值
+ * @param[in] limit 绝对值上限，调用方保证为正数
+ * @return 限幅后的值
+ */
+static float LADRC_Clamp(float value, float limit)
+{
+    if (value > limit)
+    {
+        return limit;
     }
-  } else {
-    ctrl->deadband_settle_time = 0.0f;
-  }
+    if (value < -limit)
+    {
+        return -limit;
+    }
+    return value;
+}
 
-  /* LTD：平滑过渡到目标角度。 */
-  const float fh = -ctrl->param.r * ctrl->param.r * (ctrl->v1 - reference)
-                   - 2.0f * ctrl->param.r * ctrl->v2;
-  ctrl->v2 += ctrl->half_T * (fh + ctrl->v2_i);
-  ctrl->v1 += ctrl->half_T * (ctrl->v2 + ctrl->v1_i);
-  ctrl->v2_i = fh;
-  ctrl->v1_i = ctrl->v2;
+/**
+ * @brief 执行一拍观测器和状态误差反馈
+ *
+ * @param[in,out] ctrl 控制器实例，调用方保证非空
+ * @param[in] error 角度误差，单位 rad，已由调用方处理环绕
+ * @param[in] feedback 连续角度反馈，单位 rad
+ * @param[in] angular_speed 实测角速度，单位 rad/s
+ * @param[in] reference_rate 目标角速度前馈，单位 rad/s
+ * @param[in] previous_command 上一拍实际下发的归一化指令
+ * @return 限幅后的归一化电机指令
+ */
+static float LADRC_Step(LADRC_t *ctrl, float error, float feedback, float angular_speed,
+                        float reference_rate, float previous_command)
+{
+    // 陀螺仪缺失时保留观测器速度估计，参考角速度缺失时按零前馈处理
+    const float control_rate = isfinite(reference_rate) ? reference_rate : 0.0f;
+    const float rate_feedback = isfinite(angular_speed) ? angular_speed : ctrl->z2;
 
-  /* LESO：用上次输出估计角度、角速度和总扰动。 */
-  const float e = ctrl->z1 - feedback;
-  const float dz3 = -ctrl->beta3 * e;
-  const float dz2 = ctrl->z3 - ctrl->beta2 * e + ctrl->param.b0 * ctrl->output;
-  const float dz1 = ctrl->z2 - ctrl->beta1 * e;
-  ctrl->z3 += ctrl->half_T * (dz3 + ctrl->z3_i);
-  ctrl->z2 += ctrl->half_T * (dz2 + ctrl->z2_i);
-  ctrl->z1 += ctrl->half_T * (dz1 + ctrl->z1_i);
-  ctrl->z3_i = dz3;
-  ctrl->z2_i = dz2;
-  ctrl->z1_i = dz1;
+    // 三阶 LESO：梯形积分，输入是上一拍真正下发到电机的总指令
+    const float e = ctrl->z1 - feedback;
+    const float dz3 = -ctrl->beta3 * e;
+    const float dz2 = ctrl->z3 - ctrl->beta2 * e + ctrl->param.b0 * previous_command;
+    const float dz1 = ctrl->z2 - ctrl->beta1 * e;
+    ctrl->z3 += ctrl->half_T * (dz3 + ctrl->z3_i);
+    ctrl->z2 += ctrl->half_T * (dz2 + ctrl->z2_i);
+    ctrl->z1 += ctrl->half_T * (dz1 + ctrl->z1_i);
+    ctrl->z3_i = dz3;
+    ctrl->z2_i = dz2;
+    ctrl->z1_i = dz1;
 
-  /* LSEF：导数反馈使用实测角速度。保留 LESO 的速度状态估计扰动，避免用带噪声的采样替换观测器状态。 */
-  const float u0 = ctrl->kp * (ctrl->v1 - ctrl->z1) +
-                   ctrl->kd * (ctrl->v2 - rate_feedback);
-  const float output = (u0 - ctrl->z3) / ctrl->param.b0;
-  if (!isfinite(output) || !isfinite(ctrl->z1) || !isfinite(ctrl->z2) ||
-      !isfinite(ctrl->z3) || !isfinite(ctrl->v1) || !isfinite(ctrl->v2)) {
-    LADRC_Reset(ctrl, feedback, 0.0f);
-    return 0.0f;
-  }
-  ctrl->output = LADRC_Limit(output, ctrl->param.out_limit);
-  return ctrl->output;
+    // LSEF：位置和速度都使用实测反馈，z3 抵消摩擦、重力和参数失配
+    const float u0 = ctrl->kp * error + ctrl->kd * (control_rate - rate_feedback);
+    const float output = (u0 - ctrl->z3) / ctrl->param.b0;
+
+    // 计算链出口检查一次，非有限结果按观测器复位后的零输出处理
+    if (!isfinite(output) || !isfinite(ctrl->z1) || !isfinite(ctrl->z2) || !isfinite(ctrl->z3))
+    {
+        LADRC_Reset(ctrl, feedback, 0.0f);
+        return 0.0f;
+    }
+    ctrl->output = LADRC_Clamp(output, ctrl->param.out_limit);
+    return ctrl->output;
+}
+
+int LADRC_Init(LADRC_t *ctrl, const volatile LADRC_Params_t *param, float T)
+{
+    // 先复制在线参数，再在信任边界集中检查一次
+    const LADRC_Params_t p = {
+        .b0 = param->b0,
+        .wc = param->wc,
+        .w0 = param->w0,
+        .out_limit = param->out_limit,
+    };
+    if (ctrl == NULL || param == NULL || !isfinite(T) || T <= 0.0f || !isfinite(p.b0) ||
+        fabsf(p.b0) < 1.0e-6f || !isfinite(p.wc) || p.wc <= 0.0f || !isfinite(p.w0) ||
+        p.w0 <= 0.0f || !isfinite(p.out_limit) || p.out_limit <= 0.0f)
+    {
+        return -1;
+    }
+
+    // 观测器按三重极点 -w0 配置，反馈按临界阻尼二阶系统配置
+    memset(ctrl, 0, sizeof(*ctrl));
+    ctrl->param = p;
+    ctrl->T = T;
+    ctrl->half_T = 0.5f * T;
+    ctrl->beta1 = 3.0f * p.w0;
+    ctrl->beta2 = 3.0f * p.w0 * p.w0;
+    ctrl->beta3 = p.w0 * p.w0 * p.w0;
+    ctrl->kp = p.wc * p.wc;
+    ctrl->kd = 2.0f * p.wc;
+    return 0;
+}
+
+void LADRC_Reset(LADRC_t *ctrl, float angle, float angular_speed)
+{
+    // 复位后观测器与实测状态一致，扰动估计从零开始
+    ctrl->z1 = angle;
+    ctrl->z2 = angular_speed;
+    ctrl->z3 = 0.0f;
+    ctrl->z1_i = 0.0f;
+    ctrl->z2_i = 0.0f;
+    ctrl->z3_i = 0.0f;
+    ctrl->output = 0.0f;
+}
+
+float LADRC_Update(LADRC_t *ctrl, float reference, float feedback, float angular_speed,
+                   float reference_rate, float previous_command)
+{
+    // 外部角度和角速度来自 IMU，非法帧不进入观测器
+    if (ctrl == NULL || !isfinite(reference) || !isfinite(feedback))
+    {
+        return 0.0f;
+    }
+    return LADRC_Step(ctrl, reference - feedback, feedback, angular_speed, reference_rate,
+                      previous_command);
+}
+
+float LADRC_UpdateAngle(LADRC_t *ctrl, float reference, float feedback, float angular_speed,
+                        float reference_rate, float previous_command)
+{
+    if (ctrl == NULL || !isfinite(reference) || !isfinite(feedback))
+    {
+        return 0.0f;
+    }
+
+    // 观测器位置状态周期性地平移回单圈区间，连续转动时只保留一个周期内的偏差
+    if (fabsf(ctrl->z1) >= ANGLE_TRACK_TAU)
+    {
+        const float offset = truncf(ctrl->z1 / ANGLE_TRACK_TAU) * ANGLE_TRACK_TAU;
+        ctrl->z1 -= offset;
+    }
+
+    // 反馈取相对 z1 的连续角，目标取相对实测角的最短路径误差
+    const float continuous_feedback = ctrl->z1 + AngleTrack_Error(feedback, ctrl->z1);
+    const float error = AngleTrack_Error(reference, feedback);
+    return LADRC_Step(ctrl, error, continuous_feedback, angular_speed, reference_rate,
+                      previous_command);
 }

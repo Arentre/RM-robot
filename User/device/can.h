@@ -64,13 +64,14 @@ typedef enum {
   CAN_M3508_FRIC2_ID = 0x206, /* 6 */
   CAN_M2006_TRIG_ID = 0x207,  /* 7 */
 
-  CAN_GM6020_YAW_ID = 0x209, /* 5 */
-  CAN_GM6020_PIT_ID = 0x20A, /* 6 */
+  CAN_GM6020_YAW_ID = 0x209, /* Yaw 电机 ID5。 */
+  CAN_GM6020_PIT_ID = 0x20A, /* Pitch 电机 ID6。 */
 } CAN_MotorId_t;
 
 typedef struct {
   BSP_CAN_t chassis;
-  BSP_CAN_t gimbal;
+  BSP_CAN_t gimbal_yaw;
+  BSP_CAN_t gimbal_pitch;
   BSP_CAN_t shoot;
 } CAN_Params_t;
 
@@ -213,7 +214,7 @@ typedef struct {
   const CAN_Params_t *param;
   struct {
     uint32_t chassis;
-    uint32_t gimbal;
+    uint32_t gimbal[CAN_MOTOR_GIMBAL_NUM];
     uint32_t shoot;
   } mailbox;
   osMessageQueueId_t msgq_raw;

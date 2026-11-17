@@ -1,22 +1,22 @@
 /*
  * 云台模组
+ *
+ * 两轴均为“角度指令 -> 二阶 LADRC -> 归一化电流指令”的单环结构
+ * 摩擦、重力和参数失配由扩张状态观测器估计，不再叠加外部前馈
  */
 
 #pragma once
 
 #ifdef __cplusplus
-extern "C" {
+extern "C"
+{
 #endif
 
 /* 头文件 */
 #include "component/ahrs.h"
 #include "component/angle_track.h"
 #include "component/cmd.h"
-#include "component/filter.h"
-#include "component/gimbal_ff.h"
 #include "component/ladrc.h"
-#include "component/pid.h"
-#include "device/bmi088.h"
 #include "device/can.h"
 
 /* 对外常量 */
@@ -25,246 +25,211 @@ extern "C" {
 #define GIMBAL_ERR_NULL (-2) /* 运行时发现NULL指针 */
 #define GIMBAL_ERR_MODE (-3) /* 运行时配置了错误的CMD_GimbalMode_t */
 
-/* Pitch 姿态范围和机体系角速度保护。 */
-#define GIMBAL_PITCH_SAFE_LIMIT_RAD (1.22173048f)   /* 70° 软目标限位 */
-#define GIMBAL_PITCH_FAULT_LIMIT_RAD (1.39626340f)  /* 80° 异常越界保护 */
-#define GIMBAL_GYRO_SAFE_NORM_RAD_S (12.21730476f)  /* 机体系角速度模长 700°/s */
-#define GIMBAL_NORMALIZED_OUTPUT_MAX (1.0f)         /* CAN 归一化指令范围 */
+/* Pitch 姿态范围和机体系角速度保护 */
+#define GIMBAL_PITCH_SAFE_LIMIT_RAD (1.22173048f)  /* 70° 软目标限位 */
+#define GIMBAL_GYRO_SAFE_NORM_RAD_S (12.21730476f) /* 机体系角速度模长 700°/s */
+#define GIMBAL_NORMALIZED_OUTPUT_MAX (1.0f)        /* CAN 归一化指令范围 */
 
-/* 对外宏 */
-/* 对外类型 */
-
-/* 用enum组合所有PID，GIMBAL_PID_NUM长度的数组都可以用这个枚举访问 */
-enum Gimbal_PID_e {
-  GIMBAL_PID_YAW_OMEGA_IDX = 0, /* Yaw轴控制的角速度环PID的索引值 */
-  GIMBAL_PID_YAW_ANGLE_IDX,     /* Yaw轴控制的角度环PID的索引值 */
-  GIMBAL_PID_PIT_OMEGA_IDX, /* Pitch轴控制的角速度环PID的索引值 */
-  GIMBAL_PID_PIT_ANGLE_IDX, /* Pitch轴控制的角度环PID的索引值 */
-  GIMBAL_PID_NUM,           /* 总共的PID数量 */
+/* 用enum组合所有执行器，GIMBAL_ACTR_NUM长度的数组都可以用这个枚举访问 */
+enum Gimbal_Actuator_e
+{
+    GIMBAL_ACTR_YAW_IDX = 0, /* Yaw轴控制相关的索引值 */
+    GIMBAL_ACTR_PIT_IDX,     /* Pitch轴控制相关的索引值 */
+    GIMBAL_ACTR_NUM,         /* 总共的动作器数量 */
 };
 
-/* 用enum组合所有输出，GIMBAL_ACTR_NUM长度的数组都可以用这个枚举访问 */
-enum Gimbal_Acuator_e {
-  GIMBAL_ACTR_YAW_IDX = 0, /* Yaw轴控制相关的索引值 */
-  GIMBAL_ACTR_PIT_IDX,     /* Pitch轴控制相关的索引值 */
-  GIMBAL_ACTR_NUM,         /* 总共的动作器数量 */
-};
-
-typedef enum {
-  GIMBAL_TEST_STOP_NONE = 0,
-  GIMBAL_TEST_STOP_COMMAND = 1,
-  GIMBAL_TEST_STOP_TIMEOUT = 2, /* 串口轨迹超时。 */
-  GIMBAL_TEST_STOP_YAW_TRAVEL = 3, /* 保留旧诊断码，不据此限制行程。 */
-  GIMBAL_TEST_STOP_RATE = 4,       /* 机体系陀螺仪角速度模长超限。 */
-  GIMBAL_TEST_STOP_INVALID_FEEDBACK = 5,
-  GIMBAL_TEST_STOP_PITCH_PROTECT = 6,
-  GIMBAL_TEST_STOP_PITCH_TRAVEL = 7, /* 保留旧诊断码，不据此限制行程。 */
-  GIMBAL_TEST_STOP_INVALID_TARGET = 8,
-  GIMBAL_TEST_STOP_CAN_TX = 9,
-  GIMBAL_TEST_STOP_ACTUATOR_CURRENT = 10, /* 反馈电流持续超限。 */
-  GIMBAL_TEST_STOP_CAN_RX = 11,
-  GIMBAL_TEST_STOP_IMU_TIMEOUT = 12,
-  GIMBAL_TEST_STOP_FEEDBACK_JUMP = 13,
-  GIMBAL_TEST_STOP_INVALID_OUTPUT = 14,
-  GIMBAL_TEST_STOP_REMOTE_TIMEOUT = 15,
-  GIMBAL_TEST_STOP_CONTROL_TIMEOUT = 16,
-  GIMBAL_TEST_STOP_CAN_BUS_OFF = 17,
+/* 台架保护停机原因，保留旧诊断码以兼容上位机 */
+typedef enum
+{
+    GIMBAL_TEST_STOP_NONE = 0,
+    GIMBAL_TEST_STOP_COMMAND = 1,
+    GIMBAL_TEST_STOP_TIMEOUT = 2,              /* 串口轨迹超时 */
+    GIMBAL_TEST_STOP_YAW_TRAVEL = 3,           /* 保留旧诊断码，不据此限制行程 */
+    GIMBAL_TEST_STOP_RATE = 4,                 /* 机体系陀螺仪角速度模长超限 */
+    GIMBAL_TEST_STOP_INVALID_FEEDBACK = 5,
+    GIMBAL_TEST_STOP_PITCH_PROTECT = 6,        /* 旧 Pitch 越界诊断码 */
+    GIMBAL_TEST_STOP_PITCH_TRAVEL = 7,         /* 保留旧诊断码，不据此限制行程 */
+    GIMBAL_TEST_STOP_INVALID_TARGET = 8,
+    GIMBAL_TEST_STOP_CAN_TX = 9,
+    GIMBAL_TEST_STOP_ACTUATOR_CURRENT = 10,    /* 反馈电流持续超限 */
+    GIMBAL_TEST_STOP_CAN_RX = 11,
+    GIMBAL_TEST_STOP_IMU_TIMEOUT = 12,
+    GIMBAL_TEST_STOP_FEEDBACK_JUMP = 13,
+    GIMBAL_TEST_STOP_INVALID_OUTPUT = 14,
+    GIMBAL_TEST_STOP_REMOTE_TIMEOUT = 15,
+    GIMBAL_TEST_STOP_CONTROL_TIMEOUT = 16,
+    GIMBAL_TEST_STOP_CAN_BUS_OFF = 17,
 } Gimbal_TestStopReason_e;
 
-/* 供 Keil Watch 查看，上次故障原因在 CH5 解除后再使能时仍保留。 */
-typedef struct {
-  uint32_t last_reason;
-  uint32_t trip_count;
-  uint32_t fault_latched;
-  uint32_t tx_age_ms;
-  uint32_t feedback_age_ms[GIMBAL_ACTR_NUM];
-  uint32_t feedback_count[GIMBAL_ACTR_NUM];
-  uint32_t rx_queue_drop_count;
-  uint32_t imu_age_ms;
-  uint32_t accl_age_ms;
+/*
+ * 供 Keil Watch 查看的在线保护状态
+ * 上次故障原因在解除后再使能时仍保留
+ */
+typedef struct
+{
+    uint32_t last_reason;
+    uint32_t trip_count;
+    uint32_t fault_latched;
+    uint32_t tx_age_ms;
+    uint32_t feedback_age_ms[GIMBAL_ACTR_NUM];
+    uint32_t feedback_count[GIMBAL_ACTR_NUM];
+    uint32_t rx_queue_drop_count;
+    uint32_t imu_age_ms;
+    uint32_t accl_age_ms;
 } GimbalProtectionStatus_t;
 
 extern volatile GimbalProtectionStatus_t gimbal_protection_status;
 
-/* 输出清零之前保存的快照，仅新保护触发时更新。解除、再使能和实时遥测均不清除快照。 */
-typedef struct {
-  uint32_t reason;
-  uint32_t tick;
-  GimbalProtectionStatus_t link;
-  uint32_t can_esr;
-  uint32_t can_tsr;
-  uint32_t output_age_ms;
-  uint32_t imu_io_error_count;
-  uint32_t invalid_feedback_count[GIMBAL_ACTR_NUM];
-  uint32_t invalid_output_count;
-  uint32_t pitch_control_enabled;
-  uint32_t serial_control_active;
-  uint32_t mismatch_count[GIMBAL_ACTR_NUM];
-  AHRS_Eulr_t attitude;
-  AHRS_Gyro_t gyro;
-  float previous_pitch;
-  float pitch_target;
-  float output[GIMBAL_ACTR_NUM];
-  float current[GIMBAL_ACTR_NUM];
-  float temperature[GIMBAL_ACTR_NUM];
+/*
+ * 输出清零之前保存的快照，仅新保护触发时更新
+ * 解除、再使能和实时遥测均不清除快照
+ */
+typedef struct
+{
+    uint32_t reason;
+    uint32_t tick;
+    GimbalProtectionStatus_t link;
+    uint32_t can_esr;
+    uint32_t can_tsr;
+    uint32_t output_age_ms;
+    uint32_t imu_io_error_count;
+    uint32_t invalid_feedback_count[GIMBAL_ACTR_NUM];
+    uint32_t invalid_output_count;
+    uint32_t pitch_control_enabled;
+    uint32_t serial_control_active;
+    uint32_t mismatch_count[GIMBAL_ACTR_NUM];
+    AHRS_Eulr_t attitude;
+    AHRS_Gyro_t gyro;
+    float previous_pitch;
+    float pitch_target;
+    float output[GIMBAL_ACTR_NUM];
+    float current[GIMBAL_ACTR_NUM];
+    float temperature[GIMBAL_ACTR_NUM];
 } GimbalFaultSnapshot_t;
 
 extern volatile GimbalFaultSnapshot_t gimbal_fault_snapshot;
 
-/* 云台参数的结构体，包含所有初始化用的参数，通常是const，存好几组。*/
-typedef struct {
-  const KPID_Params_t pid[GIMBAL_PID_NUM]; /* 云台电机控制PID的参数 */
-
-  /* 低通滤波器截止频率 */
-  struct {
-    float out;  /* 电机输出 */
-    float gyro; /* 陀螺仪数据 */
-  } low_pass_cutoff_freq;
-
-  float pitch_travel_rad; /* 云台pitch轴行程弧度 */
-
-  /* 设置默认运动方向 */
-  struct {
-    bool yaw;
-    bool pit;
-  } reverse;
-
+/*
+ * 云台初始化参数
+ * reverse 表示电机安装方向，控制内部统一按角度增大方向为正
+ */
+typedef struct
+{
+    struct
+    {
+        bool yaw;
+        bool pit;
+    } reverse;
 } Gimbal_Params_t;
 
-/* 软件限位 */
-typedef struct {
-  float max;
-  float min;
-} Gimbal_Limit_t;
+/* 云台反馈数据，包含控制使用的姿态、角速度和电机状态 */
+typedef struct
+{
+    AHRS_Accl_t accl; /* BMI088 原始加速度，单位为 g */
+    AHRS_Gyro_t gyro; /* IMU 机体系角速度，单位 rad/s */
+    AHRS_Gyro_t eulr_rate; /* 由机体系角速度换算的 ZYX 欧拉角速率，单位 rad/s */
 
-/* 云台反馈数据的结构体，包含反馈控制用的反馈数据 */
-typedef struct {
-  AHRS_Accl_t accl; /* BMI088 原始加速度，单位为 g。 */
-  AHRS_Gyro_t gyro; /* IMU的陀螺仪数据 */
-  /* 由机体系角速度 p/q/r 换算 ZYX 欧拉角速率。
-   * Pitch 或 Roll 不为零时，角度控制器应使用换算后的速率。 */
-  AHRS_Gyro_t eulr_rate;
+    struct
+    {
+        float yaw_current; /* GM6020 转矩电流反馈，单位 A */
+        float pit_current;
+        float yaw_temp; /* 温度，单位摄氏度 */
+        float pit_temp;
+    } motor;
 
-  struct {
-    float yaw_current; /* GM6020 转矩电流反馈，单位为 A。 */
-    float pit_current;
-    float yaw_temp; /* 温度，单位为摄氏度。 */
-    float pit_temp;
-  } motor;
-
-  /* 欧拉角 */
-  struct {
-    AHRS_Eulr_t imu;     /* 由IMU计算的欧拉角 */
-    AHRS_Eulr_t encoder; /* 由编码器计算的欧拉角 */
-  } eulr;
+    struct
+    {
+        AHRS_Eulr_t imu;     /* 由 IMU 计算的欧拉角 */
+        AHRS_Eulr_t encoder; /* 仅使用 Yaw 编码器角 */
+    } eulr;
 } Gimbal_Feedback_t;
 
 /*
- * 运行的主结构体，所有这个文件里的函数都在操作这个结构体。
- * 包含了初始化参数，中间变量，输出变量。
+ * 云台运行主结构体
+ * 保存初始化参数、控制中间状态、观测器和输出
  */
-typedef struct {
-  uint32_t lask_wakeup;
-  float dt;
+typedef struct
+{
+    uint32_t last_wakeup_tick; /* 上一拍控制时刻，单位 ms */
+    float dt;                  /* 本拍控制周期，单位 s */
+    float sample_time;         /* 标称控制周期，单位 s */
 
-  const Gimbal_Params_t *param; /* 云台的参数，用Gimbal_Init设定 */
+    const Gimbal_Params_t *param; /* 云台参数，由 Gimbal_Init 设定 */
+    CMD_GimbalMode_t mode;        /* 云台模式 */
 
-  /* 模块通用 */
-  CMD_GimbalMode_t mode; /* 云台模式 */
+    struct
+    {
+        AHRS_Eulr_t eulr; /* 云台目标姿态，单位 rad */
+    } setpoint;
 
-  /* PID计算的目标值 */
-  struct {
-    AHRS_Eulr_t eulr; /* 表示云台姿态的欧拉角 */
-  } setpoint;
+    LADRC_t ladrc[GIMBAL_ACTR_NUM];    /* 两轴二阶 LADRC */
+    uint8_t ladrc_active[GIMBAL_ACTR_NUM]; /* 观测器已按当前参数初始化 */
+    uint8_t pit_limit_active;              /* Pitch 目标或反馈到达软限位 */
+    float reference_rate[GIMBAL_ACTR_NUM]; /* 本拍微分项参考角速度，单位 rad/s */
 
-  KPID_t pid[GIMBAL_PID_NUM]; /* PID数组 */
+    float out[GIMBAL_ACTR_NUM]; /* 归一化输出，电机方向 */
 
-  LADRC_t ladrc[GIMBAL_ACTR_NUM]; /* Yaw/Pitch二阶LADRC */
-  uint8_t ladrc_active[GIMBAL_ACTR_NUM];
+    Gimbal_Feedback_t feedback; /* 控制反馈 */
 
-  Gimbal_Limit_t limit;
-  float pit_control_target; /* 限位后的 LADRC 目标，单位为弧度。 */
-  uint8_t pit_limit_active;
-
-  LowPassFilter2p_t filter_out[GIMBAL_ACTR_NUM]; /* 输出滤波器滤波器数组 */
-
-  float out[GIMBAL_ACTR_NUM]; /* 输出数组 */
-
-  Gimbal_Feedback_t feedback; /* 反馈 */
-
-  /* 电机关节位置使用连续弧度，不代表世界坐标下的姿态。 */
-  AngleTrack_t encoder_track[GIMBAL_ACTR_NUM];
-  uint32_t encoder_sample_count[GIMBAL_ACTR_NUM];
-  float encoder_delta[GIMBAL_ACTR_NUM];
-  uint8_t encoder_fresh[GIMBAL_ACTR_NUM];
-  AngleAssist_t yaw_assist;
-  float yaw_control_feedback;
-
+    // 电机关节位置使用连续弧度，不代表世界坐标下的姿态
+    AngleTrack_t encoder_track;
+    uint32_t encoder_sample_count;
+    float encoder_delta;
+    uint8_t encoder_fresh;
+    AngleAssist_t yaw_assist;
+    float yaw_control_feedback;
 } Gimbal_t;
 
-/* Keil Watch调试入口：默认使用LADRC，置0可逐轴回退。 */
+/* 运行期可写的轴使能和前馈开关，供 Keil Watch 和串口调参使用 */
 extern volatile uint8_t gimbal_ladrc_yaw_enable;
 extern volatile uint8_t gimbal_ladrc_pit_enable;
-/* 沿用旧变量名，实际统计连续反馈过流的周期数。 */
+extern volatile uint8_t gimbal_stick_ff_enable;
+/* 统计连续反馈过流的周期数 */
 extern volatile uint16_t gimbal_actuator_mismatch_count[GIMBAL_ACTR_NUM];
-extern volatile float gimbal_pitch_output_filter_hz;
 extern volatile LADRC_Params_t gimbal_ladrc_yaw_param;
 extern volatile LADRC_Params_t gimbal_ladrc_pit_param;
-extern volatile uint8_t gimbal_yaw_dither_enable;
-extern volatile float gimbal_yaw_dither_amplitude;
-extern volatile float gimbal_yaw_dither_frequency_hz;
-extern volatile float gimbal_yaw_dither_output;
 
 /* 对外函数声明 */
 
 /**
- * \brief 初始化云台
+ * @brief 初始化云台并校验两轴 LADRC 参数
  *
- * \param g 包含云台数据的结构体
- * \param param 包含云台参数的结构体指针
- * \param target_freq 任务预期的运行频率
- *
- * \return 函数运行结果
+ * @param[in,out] g 云台实例，调用方保证非空
+ * @param[in] param 云台参数，调用方保证非空
+ * @param[in] target_freq 控制任务标称频率，单位 Hz
+ * @return 成功返回 0，参数非法返回 GIMBAL_ERR
  */
-int8_t Gimbal_Init(Gimbal_t *g, const Gimbal_Params_t *param, float limit,
-                   float target_freq);
+int8_t Gimbal_Init(Gimbal_t *g, const Gimbal_Params_t *param, float target_freq);
 
 /**
- * \brief 通过CAN设备更新云台反馈信息
+ * @brief 通过 CAN 反馈更新云台电机状态和 Yaw 连续编码器角
  *
- * \param gimbal 云台
- * \param can CAN设备
- *
- * \return 函数运行结果
+ * @param[in,out] gimbal 云台实例，调用方保证非空
+ * @param[in] can CAN 设备反馈快照，调用方保证非空
+ * @return 成功返回 0，参数为空返回 GIMBAL_ERR
  */
 int8_t Gimbal_UpdateFeedback(Gimbal_t *gimbal, const CAN_t *can);
 
 /**
- * \brief 运行云台控制逻辑
+ * @brief 运行一拍云台控制，更新两轴归一化输出
  *
- * \param g 包含云台数据的结构体
- * \param fb 云台反馈信息
- * \param g_cmd 云台控制指令
- * \param dt_sec 两次调用的时间间隔
- *
- * \return 函数运行结果
+ * @param[in,out] g 云台实例，调用方保证非空
+ * @param[in,out] g_cmd 云台指令，增量在函数内消费并清零
+ * @param[in] now 当前控制时刻，单位 ms
+ * @param[in] previous_output 每轴最近成功入 CAN 发送邮箱的指令，使用电机方向
+ * @return 成功返回 0，参数为空返回 GIMBAL_ERR
  */
-int8_t Gimbal_Control(Gimbal_t *g, CMD_GimbalCmd_t *g_cmd, uint32_t now);
+int8_t Gimbal_Control(Gimbal_t *g, CMD_GimbalCmd_t *g_cmd, uint32_t now,
+                      CAN_GimbalOutput_t previous_output);
 
 /**
- * \brief 复制云台输出值
+ * @brief 复制两轴归一化输出到 CAN 设备结构
  *
- * \param s 包含云台数据的结构体
- * \param out CAN设备云台输出结构体
+ * @param[in] g 云台实例，调用方保证非空
+ * @param[out] out CAN 云台输出，调用方保证非空
+ * @return 无返回值
  */
 void Gimbal_DumpOutput(Gimbal_t *g, CAN_GimbalOutput_t *out);
-
-/**
- * \brief 清空输出值
- *
- * \param output 要清空的结构体
- */
-void Gimbal_ResetOutput(CAN_GimbalOutput_t *output);
 
 #ifdef __cplusplus
 }

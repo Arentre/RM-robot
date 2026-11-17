@@ -55,7 +55,10 @@ void MX_CAN1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN CAN1_Init 2 */
-
+  /* 参考同车工程，在 HAL 启动总线前启用硬件重传和 bus-off 恢复。 */
+  hcan1.Init.AutoBusOff = ENABLE;
+  hcan1.Init.AutoRetransmission = ENABLE;
+  MODIFY_REG(hcan1.Instance->MCR, CAN_MCR_NART, CAN_MCR_ABOM);
   /* USER CODE END CAN1_Init 2 */
 
 }
@@ -87,7 +90,10 @@ void MX_CAN2_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN CAN2_Init 2 */
-
+  /* 参考同车工程，在 HAL 启动总线前启用硬件重传和 bus-off 恢复。 */
+  hcan2.Init.AutoBusOff = ENABLE;
+  hcan2.Init.AutoRetransmission = ENABLE;
+  MODIFY_REG(hcan2.Instance->MCR, CAN_MCR_NART, CAN_MCR_ABOM);
   /* USER CODE END CAN2_Init 2 */
 
 }

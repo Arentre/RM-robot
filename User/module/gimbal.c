@@ -1,529 +1,344 @@
 /*
  * 云台模组
+ *
+ * 控制链：CMD 指令 -> 目标姿态与摇杆速度前馈 -> 两轴 LADRC -> 归一化电流
+ * 摩擦、重力和安装偏差由 LADRC 的扩张状态观测器统一估计，不再叠加外部前馈
  */
 
 /* 头文件 */
 #include "gimbal.h"
 #include "component/joint_limit.h"
 
+#include <math.h>
 #include <string.h>
 
-#include "bsp/mm.h"
-
-/* 私有类型 */
-/* 私有常量 */
-/* 私有宏 */
 /* 私有变量 */
-volatile uint8_t gimbal_pitch_protect_active = 0U;
-volatile GimbalBreakaway_t gimbal_yaw_breakaway;
-volatile GimbalBreakaway_t gimbal_pitch_breakaway;
-static float gimbal_yaw_dither_phase = 0.0f;
 /* 私有函数 */
 
-static void Gimbal_UpdateEulerRate(Gimbal_t *g) {
-  const float roll = g->feedback.eulr.imu.rol;
-  const float pitch = g->feedback.eulr.imu.pit;
-  const float p = g->feedback.gyro.x;
-  const float q = g->feedback.gyro.y;
-  const float r = g->feedback.gyro.z;
-  const float cos_roll = cosf(roll);
-  const float sin_roll = sinf(roll);
-  const float cos_pitch = cosf(pitch);
+/**
+ * @brief 由机体系角速度换算 ZYX 欧拉角速率，供两轴角度环使用
+ *
+ * @param[in,out] g 云台实例，调用方保证非空
+ * @return 无返回值
+ */
+static void Gimbal_UpdateEulerRate(Gimbal_t *g)
+{
+    const float roll = g->feedback.eulr.imu.rol;
+    const float pitch = g->feedback.eulr.imu.pit;
+    const float p = g->feedback.gyro.x;
+    const float q = g->feedback.gyro.y;
+    const float r = g->feedback.gyro.z;
+    const float cos_roll = cosf(roll);
+    const float sin_roll = sinf(roll);
+    const float cos_pitch = cosf(pitch);
 
-  if (!isfinite(roll) || !isfinite(pitch) || !isfinite(p) || !isfinite(q) ||
-      !isfinite(r) || fabsf(cos_pitch) < 0.1f) {
-    g->feedback.eulr_rate = g->feedback.gyro;
-    return;
-  }
-
-  const float pitch_rate = cos_roll * q - sin_roll * r;
-  const float yaw_rate =
-      (sin_roll * q + cos_roll * r) / cos_pitch;
-  g->feedback.eulr_rate.x =
-      p + sinf(pitch) * yaw_rate;
-  g->feedback.eulr_rate.y = pitch_rate;
-  g->feedback.eulr_rate.z = yaw_rate;
-}
-
-static void Gimbal_ApplyFeedforward(Gimbal_t *g) {
-  if (g == NULL || g->mode != GIMBAL_MODE_ABSOLUTE ||
-      gimbal_pitch_protect_active != 0U) {
-    GimbalFriction_Reset(&gimbal_yaw_friction);
-    GimbalFriction_Reset(&gimbal_pitch_friction);
-    GimbalBreakaway_Reset(&gimbal_yaw_breakaway);
-    GimbalBreakaway_Reset(&gimbal_pitch_breakaway);
-    GimbalGravity_Reset(&gimbal_pitch_gravity);
-    return;
-  }
-
-  const float yaw_error = CircleError(g->setpoint.eulr.yaw,
-                                      g->yaw_control_feedback, M_2PI);
-  const float yaw_output = g->out[GIMBAL_ACTR_YAW_IDX];
-  if (gimbal_ladrc_yaw_enable != 0U &&
-      g->ladrc[GIMBAL_ACTR_YAW_IDX].deadband_active != 0U) {
-    g->out[GIMBAL_ACTR_YAW_IDX] +=
-        GimbalFriction_Release(&gimbal_yaw_friction, g->dt);
-  } else {
-    g->out[GIMBAL_ACTR_YAW_IDX] += GimbalFriction_YawUpdate(
-        &gimbal_yaw_friction, yaw_error, g->feedback.eulr_rate.z,
-        yaw_output, g->dt);
-  }
-  if (gimbal_yaw_friction.enable != 0U && gimbal_ladrc_yaw_enable != 0U &&
-      g->ladrc_active[GIMBAL_ACTR_YAW_IDX] != 0U &&
-      g->ladrc[GIMBAL_ACTR_YAW_IDX].deadband_active == 0U) {
-    g->out[GIMBAL_ACTR_YAW_IDX] += GimbalBreakaway_Update(
-        &gimbal_yaw_breakaway, g->setpoint.eulr.yaw, yaw_error,
-        g->feedback.eulr_rate.z, yaw_output,
-        1.5f * g->ladrc[GIMBAL_ACTR_YAW_IDX].param.deadband_rad,
-        gimbal_yaw_breakaway_max, g->dt);
-  } else {
-    GimbalBreakaway_Reset(&gimbal_yaw_breakaway);
-  }
-
-  if (gimbal_ladrc_pit_enable != 0U) {
-    const float pitch_error = CircleError(g->pit_control_target,
-                                          g->feedback.eulr.imu.pit, M_2PI);
-    const float pitch_output = g->out[GIMBAL_ACTR_PIT_IDX];
-    if (g->ladrc[GIMBAL_ACTR_PIT_IDX].deadband_active != 0U) {
-      g->out[GIMBAL_ACTR_PIT_IDX] +=
-          GimbalFriction_Release(&gimbal_pitch_friction, g->dt);
-    } else {
-      g->out[GIMBAL_ACTR_PIT_IDX] += GimbalFriction_Update(
-          &gimbal_pitch_friction, pitch_error, g->feedback.eulr_rate.y,
-          g->dt);
+    // 俯仰接近 90° 时欧拉角速率奇异，退化为机体系角速度，避免除零放大
+    if (!isfinite(roll) || !isfinite(pitch) || !isfinite(p) || !isfinite(q) ||
+        !isfinite(r) || fabsf(cos_pitch) < 0.1f)
+    {
+        g->feedback.eulr_rate = g->feedback.gyro;
+        return;
     }
-    if (gimbal_pitch_friction.enable != 0U &&
-        g->ladrc_active[GIMBAL_ACTR_PIT_IDX] != 0U &&
-        g->ladrc[GIMBAL_ACTR_PIT_IDX].deadband_active == 0U &&
-        JointLimit_Output(g->feedback.eulr.imu.pit, pitch_error,
-            -GIMBAL_PITCH_SAFE_LIMIT_RAD, GIMBAL_PITCH_SAFE_LIMIT_RAD) != 0.0f) {
-      g->out[GIMBAL_ACTR_PIT_IDX] += GimbalBreakaway_Update(
-          &gimbal_pitch_breakaway, g->pit_control_target, pitch_error,
-          g->feedback.eulr_rate.y, pitch_output,
-          1.5f * g->ladrc[GIMBAL_ACTR_PIT_IDX].param.deadband_rad,
-          gimbal_pitch_breakaway_max, g->dt);
-    } else {
-      GimbalBreakaway_Reset(&gimbal_pitch_breakaway);
-    }
-    /* 重力项校准后，Pitch 到位时仍需保留重力补偿。 */
-    g->out[GIMBAL_ACTR_PIT_IDX] +=
-        GimbalGravity_Update(&gimbal_pitch_gravity,
-                             g->feedback.eulr.imu.pit);
-  } else {
-    GimbalFriction_Reset(&gimbal_pitch_friction);
-    GimbalBreakaway_Reset(&gimbal_pitch_breakaway);
-    GimbalGravity_Reset(&gimbal_pitch_gravity);
-  }
-}
 
-static uint8_t Gimbal_LADRCParamChanged(
-    const LADRC_t *ctrl, const volatile LADRC_Params_t *param) {
-  return ctrl->param.r != param->r || ctrl->param.b0 != param->b0 ||
-         ctrl->param.wc != param->wc ||
-         ctrl->param.w0 != param->w0 ||
-         ctrl->param.out_limit != param->out_limit ||
-         ctrl->param.deadband_rad != param->deadband_rad;
-}
-
-static float Gimbal_LADRCControl(LADRC_t *ctrl,
-                                 const volatile LADRC_Params_t *param,
-                                 uint8_t *active, float setpoint,
-                                 float feedback, float angular_speed,
-                                 float sample_time) {
-  if (*active == 0U || Gimbal_LADRCParamChanged(ctrl, param)) {
-    if (LADRC_Init(ctrl, param, sample_time) != 0) {
-      *active = 0U;
-      return 0.0f;
-    }
-    LADRC_Reset(ctrl, feedback, angular_speed);
-    *active = 1U;
-  }
-
-  return LADRC_UpdateAngle(ctrl, setpoint, feedback, angular_speed);
+    const float pitch_rate = cos_roll * q - sin_roll * r;
+    const float yaw_rate = (sin_roll * q + cos_roll * r) / cos_pitch;
+    g->feedback.eulr_rate.x = p + sinf(pitch) * yaw_rate;
+    g->feedback.eulr_rate.y = pitch_rate;
+    g->feedback.eulr_rate.z = yaw_rate;
 }
 
 /**
- * \brief 设置云台模式
+ * @brief 检查在线参数副本是否与控制器当前参数不同
  *
- * \param c 包含云台数据的结构体
- * \param mode 要设置的模式
- *
- * \return 函数运行结果
+ * @param[in] ctrl 控制器实例，调用方保证非空
+ * @param[in] param 在线参数副本，调用方保证非空
+ * @return 任一参数变化时返回 1，否则返回 0
  */
-static int8_t Gimbal_SetMode(Gimbal_t *g, CMD_GimbalMode_t mode) {
-  if (g == NULL) return -1;
-  if (mode == g->mode) return GIMBAL_OK;
+static uint8_t Gimbal_LADRCParamChanged(const LADRC_t *ctrl,
+                                        const volatile LADRC_Params_t *param)
+{
+    return ctrl->param.b0 != param->b0 || ctrl->param.wc != param->wc ||
+           ctrl->param.w0 != param->w0 || ctrl->param.out_limit != param->out_limit;
+}
 
-  /* 切换模式后重置PID和滤波器 */
-  for (uint8_t i = 0; i < GIMBAL_PID_NUM; i++) {
-    PID_Reset(g->pid + i);
-  }
-  for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) {
-    LowPassFilter2p_Reset(g->filter_out + i, 0.0f);
-  }
+/**
+ * @brief 推进单轴 LADRC，参数变化或重新使能时先复位观测器
+ *
+ * @param[in,out] g 云台实例，调用方保证非空
+ * @param[in] axis 轴索引，GIMBAL_ACTR_YAW_IDX 或 GIMBAL_ACTR_PIT_IDX
+ * @param[in] enabled 该轴本拍允许输出
+ * @param[in] reference 目标角度，单位 rad
+ * @param[in] feedback 实测角度，单位 rad
+ * @param[in] angular_speed 实测角速度，单位 rad/s
+ * @param[in] reference_rate 摇杆角速度前馈，单位 rad/s，NAN 表示关闭
+ * @param[in] previous_command 上一拍实际下发的归一化指令
+ * @return 无返回值
+ */
+static void Gimbal_ControlAxis(Gimbal_t *g, uint8_t axis, uint8_t enabled,
+                               float reference, float feedback, float angular_speed,
+                               float reference_rate, float previous_command)
+{
+    LADRC_t *ctrl = &g->ladrc[axis];
+    const volatile LADRC_Params_t *param = axis == GIMBAL_ACTR_YAW_IDX ?
+        &gimbal_ladrc_yaw_param : &gimbal_ladrc_pit_param;
 
-  /* 进入绝对模式时从当前姿态起步。卸力时保留上次目标，避免 STOP 在遥测中产生无端的 0°/360° 跳变。 */
-  if (mode == GIMBAL_MODE_ABSOLUTE) {
-    g->setpoint.eulr.yaw = g->yaw_control_feedback;
-    g->setpoint.eulr.pit = g->feedback.eulr.imu.pit;
-  } else if ((g->mode == GIMBAL_MODE_RELAX) &&
-             (mode == GIMBAL_MODE_RELATIVE)) {
-    g->setpoint.eulr.yaw = g->feedback.eulr.encoder.yaw;
-  }
+    // 轴被关闭时清零输出，下次使能重新按实测状态起控
+    if (enabled == 0U)
+    {
+        g->ladrc_active[axis] = 0U;
+        g->out[axis] = 0.0f;
+        return;
+    }
 
-  g->mode = mode;
-  return 0;
+    // 首次运行或在线参数变化时重建增益，并从当前实测状态复位观测器
+    if (g->ladrc_active[axis] == 0U || Gimbal_LADRCParamChanged(ctrl, param))
+    {
+        if (LADRC_Init(ctrl, param, g->sample_time) != 0)
+        {
+            g->ladrc_active[axis] = 0U;
+            g->out[axis] = 0.0f;
+            return;
+        }
+        LADRC_Reset(ctrl, feedback, angular_speed);
+        g->ladrc_active[axis] = 1U;
+    }
+
+    // Yaw 使用单圈角度和最短路径误差，Pitch 使用带符号角度
+    if (axis == GIMBAL_ACTR_YAW_IDX)
+    {
+        g->out[axis] = LADRC_UpdateAngle(ctrl, reference, feedback, angular_speed,
+                                         reference_rate, previous_command);
+    }
+    else
+    {
+        g->out[axis] = LADRC_Update(ctrl, reference, feedback, angular_speed,
+                                    reference_rate, previous_command);
+    }
+}
+
+/**
+ * @brief 切换云台模式并在进入角度模式时从当前姿态起控
+ *
+ * @param[in,out] g 云台实例，调用方保证非空
+ * @param[in] mode 目标模式
+ * @return 无返回值
+ */
+static void Gimbal_SetMode(Gimbal_t *g, CMD_GimbalMode_t mode)
+{
+    if (mode == g->mode)
+    {
+        return;
+    }
+
+    // 模式变化后两轴都需要重新初始化观测器，避免沿用上一个模式的输出历史
+    for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++)
+    {
+        g->ladrc_active[i] = 0U;
+        g->out[i] = 0.0f;
+    }
+
+    // 进入角度模式时捕获当前姿态，避免追赶停机前的旧目标
+    if (mode == GIMBAL_MODE_ABSOLUTE)
+    {
+        g->setpoint.eulr.yaw = g->yaw_control_feedback;
+        g->setpoint.eulr.pit = g->feedback.eulr.imu.pit;
+    }
+    else if (g->mode == GIMBAL_MODE_RELAX && mode == GIMBAL_MODE_RELATIVE)
+    {
+        g->setpoint.eulr.yaw = g->feedback.eulr.encoder.yaw;
+    }
+    g->mode = mode;
 }
 
 /* 对外函数 */
 
-/**
- * \brief 初始化云台
- *
- * \param g 包含云台数据的结构体
- * \param param 包含云台参数的结构体指针
- * \param target_freq 任务预期的运行频率
- *
- * \return 函数运行结果
- */
-int8_t Gimbal_Init(Gimbal_t *g, const Gimbal_Params_t *param, float limit_max,
-                   float target_freq) {
-  if (g == NULL) return -1;
+int8_t Gimbal_Init(Gimbal_t *g, const Gimbal_Params_t *param, float target_freq)
+{
+    if (g == NULL || param == NULL || !isfinite(target_freq) || target_freq <= 0.0f)
+    {
+        return GIMBAL_ERR;
+    }
 
-  g->param = param;            /* 初始化参数 */
-  g->mode = GIMBAL_MODE_RELAX; /* 设置默认模式 */
-  memset(g->encoder_track, 0, sizeof(g->encoder_track));
-  memset(g->encoder_sample_count, 0, sizeof(g->encoder_sample_count));
-  memset(g->encoder_delta, 0, sizeof(g->encoder_delta));
-  memset(g->encoder_fresh, 0, sizeof(g->encoder_fresh));
-  memset(&g->yaw_assist, 0, sizeof(g->yaw_assist));
-  g->yaw_control_feedback = 0.0f;
+    // 清空编码器辅助状态和观测器，默认保持卸力模式
+    memset(g, 0, sizeof(*g));
+    g->param = param;
+    g->mode = GIMBAL_MODE_RELAX;
+    g->sample_time = 1.0f / target_freq;
+    g->last_wakeup_tick = osKernelGetTickCount();
 
-  /* 设置软件限位 */
-  if (g->param->reverse.pit) CircleReverse(&limit_max);
-  g->limit.min = g->limit.max = limit_max;
-  CircleAdd(&(g->limit.min), -g->param->pitch_travel_rad, M_2PI);
-
-  /* 初始化云台电机控制PID和LPF */
-  PID_Init(&(g->pid[GIMBAL_PID_YAW_ANGLE_IDX]), KPID_MODE_NO_D, target_freq,
-           &(g->param->pid[GIMBAL_PID_YAW_ANGLE_IDX]));
-  PID_Init(&(g->pid[GIMBAL_PID_YAW_OMEGA_IDX]), KPID_MODE_CALC_D, target_freq,
-           &(g->param->pid[GIMBAL_PID_YAW_OMEGA_IDX]));
-
-  PID_Init(&(g->pid[GIMBAL_PID_PIT_ANGLE_IDX]), KPID_MODE_NO_D, target_freq,
-           &(g->param->pid[GIMBAL_PID_PIT_ANGLE_IDX]));
-  PID_Init(&(g->pid[GIMBAL_PID_PIT_OMEGA_IDX]), KPID_MODE_CALC_D, target_freq,
-           &(g->param->pid[GIMBAL_PID_PIT_OMEGA_IDX]));
-
-  const float sample_time = 1.0f / target_freq;
-  LADRC_Init(&(g->ladrc[GIMBAL_ACTR_YAW_IDX]), &gimbal_ladrc_yaw_param,
-             sample_time);
-  LADRC_Init(&(g->ladrc[GIMBAL_ACTR_PIT_IDX]), &gimbal_ladrc_pit_param,
-             sample_time);
-  g->ladrc_active[GIMBAL_ACTR_YAW_IDX] = 0U;
-  g->ladrc_active[GIMBAL_ACTR_PIT_IDX] = 0U;
-
-  for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) {
-    LowPassFilter2p_Init(g->filter_out + i, target_freq,
-                         g->param->low_pass_cutoff_freq.out);
-  }
-  return 0;
+    // 两轴参数在初始化时各校验一次，非法时由任务保持零输出
+    if (LADRC_Init(&g->ladrc[GIMBAL_ACTR_YAW_IDX], &gimbal_ladrc_yaw_param,
+                   g->sample_time) != 0 ||
+        LADRC_Init(&g->ladrc[GIMBAL_ACTR_PIT_IDX], &gimbal_ladrc_pit_param,
+                   g->sample_time) != 0)
+    {
+        return GIMBAL_ERR;
+    }
+    return GIMBAL_OK;
 }
 
-/**
- * \brief 通过CAN设备更新云台反馈信息
- *
- * \param gimbal 云台
- * \param can CAN设备
- *
- * \return 函数运行结果
- */
-int8_t Gimbal_UpdateFeedback(Gimbal_t *gimbal, const CAN_t *can) {
-  if (gimbal == NULL) return -1;
-  if (can == NULL) return -1;
+int8_t Gimbal_UpdateFeedback(Gimbal_t *gimbal, const CAN_t *can)
+{
+    if (gimbal == NULL || can == NULL)
+    {
+        return GIMBAL_ERR;
+    }
 
-  gimbal->feedback.eulr.encoder.yaw = can->motor.gimbal.named.yaw.rotor_angle;
-  gimbal->feedback.eulr.encoder.pit = can->motor.gimbal.named.pit.rotor_angle;
-  gimbal->feedback.motor.yaw_current =
-      can->motor.gimbal.named.yaw.torque_current;
-  gimbal->feedback.motor.pit_current =
-      can->motor.gimbal.named.pit.torque_current;
-  gimbal->feedback.motor.yaw_temp = can->motor.gimbal.named.yaw.temp;
-  gimbal->feedback.motor.pit_temp = can->motor.gimbal.named.pit.temp;
+    // 先保存本拍电机反馈，反装轴在这里统一翻到控制方向
+    gimbal->feedback.eulr.encoder.yaw = can->motor.gimbal.named.yaw.rotor_angle;
+    gimbal->feedback.motor.yaw_current = can->motor.gimbal.named.yaw.torque_current;
+    gimbal->feedback.motor.pit_current = can->motor.gimbal.named.pit.torque_current;
+    gimbal->feedback.motor.yaw_temp = can->motor.gimbal.named.yaw.temp;
+    gimbal->feedback.motor.pit_temp = can->motor.gimbal.named.pit.temp;
+    if (gimbal->param->reverse.yaw)
+    {
+        CircleReverse(&gimbal->feedback.eulr.encoder.yaw);
+    }
 
-  if (gimbal->param->reverse.yaw)
-    CircleReverse(&(gimbal->feedback.eulr.encoder.yaw));
-  if (gimbal->param->reverse.pit)
-    CircleReverse(&(gimbal->feedback.eulr.encoder.pit));
+    // 编码器每帧只展开一次，同一反馈重复到达时不再累计角度
+    const uint8_t yaw = CAN_MOTOR_GIMBAL_YAW;
+    gimbal->encoder_fresh = 0U;
+    gimbal->encoder_delta = 0.0f;
+    if (can->gimbal_feedback_count[yaw] == 0U ||
+        can->gimbal_feedback_count[yaw] == gimbal->encoder_sample_count)
+    {
+        return GIMBAL_OK;
+    }
 
-  const float encoder_angle[GIMBAL_ACTR_NUM] = {
-      gimbal->feedback.eulr.encoder.yaw, gimbal->feedback.eulr.encoder.pit};
-  const uint32_t now = osKernelGetTickCount();
-  const uint32_t max_gap = (20U * osKernelGetTickFreq() + 999U) / 1000U;
-  for (uint8_t i = 0U; i < GIMBAL_ACTR_NUM; i++) {
-    gimbal->encoder_fresh[i] = 0U;
-    gimbal->encoder_delta[i] = 0.0f;
-    if (can->gimbal_feedback_count[i] == 0U ||
-        can->gimbal_feedback_count[i] == gimbal->encoder_sample_count[i])
-      continue;
-    AngleTrack_t *track = &gimbal->encoder_track[i];
-    const uint8_t continuous_sample =
-        track->ready != 0U &&
-        (uint32_t)(can->gimbal_feedback_tick[i] - track->sample_tick) <= max_gap &&
-        (uint32_t)(now - can->gimbal_feedback_tick[i]) <= max_gap;
+    // 只有相邻采样间隔和当前数据龄期都在 20 ms 内才认为编码器可连续展开
+    const uint32_t now = osKernelGetTickCount();
+    const uint32_t max_gap = (20U * osKernelGetTickFreq() + 999U) / 1000U;
+    AngleTrack_t *track = &gimbal->encoder_track;
+    const uint32_t sample_tick = can->gimbal_feedback_tick[yaw];
+    const uint8_t continuous_sample = track->ready != 0U &&
+        (uint32_t)(sample_tick - track->sample_tick) <= max_gap &&
+        (uint32_t)(now - sample_tick) <= max_gap;
     const float previous = track->continuous;
-    AngleTrack_Update(track, encoder_angle[i], can->gimbal_feedback_tick[i],
-                       max_gap);
-    if (continuous_sample != 0U) {
-      gimbal->encoder_delta[i] = track->continuous - previous;
-      gimbal->encoder_fresh[i] = 1U;
+    AngleTrack_Update(track, gimbal->feedback.eulr.encoder.yaw, sample_tick, max_gap);
+    if (continuous_sample != 0U)
+    {
+        gimbal->encoder_delta = track->continuous - previous;
+        gimbal->encoder_fresh = 1U;
     }
-    gimbal->encoder_sample_count[i] = can->gimbal_feedback_count[i];
-  }
-
-  return 0;
+    gimbal->encoder_sample_count = can->gimbal_feedback_count[yaw];
+    return GIMBAL_OK;
 }
 
-/**
- * \brief 运行云台控制逻辑
- *
- * \param g 包含云台数据的结构体
- * \param fb 云台反馈信息
- * \param g_cmd 云台控制指令
- * \param dt_sec 两次调用的时间间隔
- *
- * \return 函数运行结果
- */
-int8_t Gimbal_Control(Gimbal_t *g, CMD_GimbalCmd_t *g_cmd, uint32_t now) {
-  if (g == NULL) return -1;
-  if (g_cmd == NULL) return -1;
-
-  g->dt = (float)(now - g->lask_wakeup) / 1000.0f;
-  g->lask_wakeup = now;
-
-  Gimbal_UpdateEulerRate(g);
-  const float assist_dt = g->dt > 0.0f && g->dt <= 0.02f ? g->dt : 0.002f;
-  const float yaw_continuous = AngleAssist_Update(
-      &g->yaw_assist, g->feedback.eulr.imu.yaw,
-      g->feedback.eulr_rate.z * assist_dt,
-      g->encoder_delta[GIMBAL_ACTR_YAW_IDX],
-      g->encoder_fresh[GIMBAL_ACTR_YAW_IDX]);
-  g->yaw_control_feedback = fmodf(yaw_continuous, M_2PI);
-  if (g->yaw_control_feedback < 0.0f) g->yaw_control_feedback += M_2PI;
-  Gimbal_SetMode(g, g_cmd->mode);
-  gimbal_pitch_protect_active =
-      fabsf(g->feedback.eulr.imu.pit) > GIMBAL_PITCH_FAULT_LIMIT_RAD;
-
-  /* yaw坐标正方向与遥控器操作逻辑相反 */
-  g_cmd->delta_eulr.pit = -g_cmd->delta_eulr.pit;
-  g_cmd->delta_eulr.yaw = -g_cmd->delta_eulr.yaw;
-
-  /* 处理yaw控制命令 */
-  CircleAdd(&(g->setpoint.eulr.yaw), g_cmd->delta_eulr.yaw, M_2PI);
-
-  /* 处理pitch控制命令，软件限位 */
-  /* Pitch 目标与实时 IMU 反馈分开。旧编码器端点校准曾误报 −70°，当前使用独立的软件限位。 */
-  const float requested_pitch =
-      g->setpoint.eulr.pit + g_cmd->delta_eulr.pit;
-  g->pit_control_target = JointLimit_Target(
-      requested_pitch, -GIMBAL_PITCH_SAFE_LIMIT_RAD, GIMBAL_PITCH_SAFE_LIMIT_RAD);
-  g->pit_limit_active =
-      fabsf(g->pit_control_target - requested_pitch) > 0.00001f ||
-      fabsf(g->feedback.eulr.imu.pit) >= GIMBAL_PITCH_SAFE_LIMIT_RAD;
-  g->setpoint.eulr.pit = g->pit_control_target;
-
-  /* 重置输入指令，防止重复处理 */
-  AHRS_ResetEulr(&(g_cmd->delta_eulr));
-
-  /* 控制相关逻辑 */
-  float yaw_omega_set_point;
-  switch (g->mode) {
-    case GIMBAL_MODE_RELAX:
-      for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) g->out[i] = 0.0f;
-      for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) g->ladrc_active[i] = 0U;
-      break;
-
-    case GIMBAL_MODE_ABSOLUTE:
-      /* ZYX 欧拉角在 Pitch 接近 ±90° 时存在奇异性，该区域禁止运行解耦的双轴控制。 */
-      if (gimbal_pitch_protect_active != 0U) {
-        for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) g->out[i] = 0.0f;
-        for (uint8_t i = 0; i < GIMBAL_PID_NUM; i++) PID_Reset(g->pid + i);
-        for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) {
-          g->ladrc_active[i] = 0U;
-          g->ladrc[i].output = 0.0f;
-        }
-        break;
-      }
-
-      if (gimbal_ladrc_yaw_enable != 0U) {
-        if (g->ladrc_active[GIMBAL_ACTR_YAW_IDX] == 0U ||
-            Gimbal_LADRCParamChanged(
-                &(g->ladrc[GIMBAL_ACTR_YAW_IDX]),
-                &gimbal_ladrc_yaw_param))
-          LowPassFilter2p_Reset(
-              &(g->filter_out[GIMBAL_ACTR_YAW_IDX]), 0.0f);
-        g->out[GIMBAL_ACTR_YAW_IDX] = Gimbal_LADRCControl(
-            &(g->ladrc[GIMBAL_ACTR_YAW_IDX]), &gimbal_ladrc_yaw_param,
-            &(g->ladrc_active[GIMBAL_ACTR_YAW_IDX]), g->setpoint.eulr.yaw,
-            g->yaw_control_feedback, g->feedback.eulr_rate.z,
-            g->ladrc[GIMBAL_ACTR_YAW_IDX].T);
-      } else {
-        if (g->ladrc_active[GIMBAL_ACTR_YAW_IDX] != 0U) {
-          PID_Reset(&(g->pid[GIMBAL_PID_YAW_ANGLE_IDX]));
-          PID_Reset(&(g->pid[GIMBAL_PID_YAW_OMEGA_IDX]));
-          LowPassFilter2p_Reset(
-              &(g->filter_out[GIMBAL_ACTR_YAW_IDX]), 0.0f);
-        }
-        g->ladrc_active[GIMBAL_ACTR_YAW_IDX] = 0U;
-        yaw_omega_set_point = PID_Calc(
-            &(g->pid[GIMBAL_PID_YAW_ANGLE_IDX]), g->setpoint.eulr.yaw,
-            g->yaw_control_feedback, 0.0f, g->dt);
-        g->out[GIMBAL_ACTR_YAW_IDX] = PID_Calc(
-            &(g->pid[GIMBAL_PID_YAW_OMEGA_IDX]), yaw_omega_set_point,
-            g->feedback.eulr_rate.z, 0.f, g->dt);
-      }
-
-      if (gimbal_ladrc_pit_enable != 0U) {
-        if (g->ladrc_active[GIMBAL_ACTR_PIT_IDX] == 0U ||
-            Gimbal_LADRCParamChanged(
-                &(g->ladrc[GIMBAL_ACTR_PIT_IDX]),
-                &gimbal_ladrc_pit_param))
-          LowPassFilter2p_Reset(
-              &(g->filter_out[GIMBAL_ACTR_PIT_IDX]), 0.0f);
-        g->out[GIMBAL_ACTR_PIT_IDX] = Gimbal_LADRCControl(
-            &(g->ladrc[GIMBAL_ACTR_PIT_IDX]), &gimbal_ladrc_pit_param,
-            &(g->ladrc_active[GIMBAL_ACTR_PIT_IDX]), g->pit_control_target,
-            g->feedback.eulr.imu.pit, g->feedback.eulr_rate.y,
-            g->ladrc[GIMBAL_ACTR_PIT_IDX].T);
-      } else {
-        /* 仅启用 Yaw 时，Pitch 电机 ID6 的指令保持为零。 */
-        g->ladrc_active[GIMBAL_ACTR_PIT_IDX] = 0U;
-        g->out[GIMBAL_ACTR_PIT_IDX] = 0.0f;
-      }
-      break;
-
-    case GIMBAL_MODE_RELATIVE:
-      for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) g->out[i] = 0.0f;
-      for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) g->ladrc_active[i] = 0U;
-      break;
-  }
-
-  Gimbal_ApplyFeedforward(g);
-
-  /* 复用二阶滤波器，按需只重配 Pitch。先重配再处理停机和到位状态，避免残留滤波输出。 */
-  const float pitch_cutoff = gimbal_pitch_output_filter_hz;
-  if (g->filter_out[GIMBAL_ACTR_PIT_IDX].cutoff_freq != pitch_cutoff) {
-    LowPassFilter2p_Init(&g->filter_out[GIMBAL_ACTR_PIT_IDX],
-                         1.0f / g->ladrc[GIMBAL_ACTR_PIT_IDX].T, pitch_cutoff);
-    LowPassFilter2p_Reset(&g->filter_out[GIMBAL_ACTR_PIT_IDX], 0.0f);
-  }
-
-  const float yaw_error =
-      CircleError(g->setpoint.eulr.yaw, g->yaw_control_feedback, M_2PI);
-  if (gimbal_yaw_dither_enable != 0U &&
-      gimbal_yaw_breakaway.phase != GIMBAL_BREAKAWAY_ACTIVE &&
-      g->mode == GIMBAL_MODE_ABSOLUTE &&
-      gimbal_pitch_protect_active == 0U &&
-      (gimbal_ladrc_yaw_enable == 0U ||
-       g->ladrc[GIMBAL_ACTR_YAW_IDX].deadband_active == 0U) &&
-      fabsf(yaw_error) > gimbal_yaw_friction.deadband_rad &&
-      fabsf(yaw_error) < 0.02617994f && /* 1.5° */
-      fabsf(g->feedback.eulr_rate.z) < 0.01745329f) { /* 1°/s */
-    gimbal_yaw_dither_phase +=
-        M_2PI * gimbal_yaw_dither_frequency_hz * g->dt;
-    if (gimbal_yaw_dither_phase >= M_2PI)
-      gimbal_yaw_dither_phase -= M_2PI;
-    gimbal_yaw_dither_output =
-        gimbal_yaw_dither_amplitude * sinf(gimbal_yaw_dither_phase);
-  } else {
-    gimbal_yaw_dither_phase = 0.0f;
-    gimbal_yaw_dither_output = 0.0f;
-  }
-  g->out[GIMBAL_ACTR_YAW_IDX] += gimbal_yaw_dither_output;
-
-  /* 输出滤波 */
-  for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++) {
-    /* 停机和异常越界必须直接清零，不能留下滤波尾迹。 */
-    if (g->mode != GIMBAL_MODE_ABSOLUTE ||
-        gimbal_pitch_protect_active != 0U) {
-      LowPassFilter2p_Reset(g->filter_out + i, 0.0f);
-      g->out[i] = 0.0f;
-      continue;
+int8_t Gimbal_Control(Gimbal_t *g, CMD_GimbalCmd_t *g_cmd, uint32_t now,
+                      CAN_GimbalOutput_t previous_output)
+{
+    if (g == NULL || g_cmd == NULL)
+    {
+        return GIMBAL_ERR;
     }
-    /* 到位时清除滤波尾迹，避免残留控制和摩擦输出；Pitch 仍可保留重力前馈。 */
-    if (g->mode == GIMBAL_MODE_ABSOLUTE && g->ladrc_active[i] != 0U &&
-        g->ladrc[i].deadband_active != 0U)
-      LowPassFilter2p_Reset(g->filter_out + i, g->out[i]);
-    g->out[i] = LowPassFilter2p_Apply(g->filter_out + i, g->out[i]);
 
-    /* 总输出在叠加前馈和滤波后再次限幅，前馈不能突破 LADRC 输出上限。 */
-    float output_limit = GIMBAL_NORMALIZED_OUTPUT_MAX;
-    if (i == GIMBAL_ACTR_YAW_IDX && gimbal_ladrc_yaw_enable != 0U)
-      output_limit = gimbal_ladrc_yaw_param.out_limit;
-    else if (i == GIMBAL_ACTR_PIT_IDX && gimbal_ladrc_pit_enable != 0U)
-      output_limit = gimbal_ladrc_pit_param.out_limit;
-    if (output_limit > GIMBAL_NORMALIZED_OUTPUT_MAX)
-      output_limit = GIMBAL_NORMALIZED_OUTPUT_MAX;
-    Clip(&g->out[i], -output_limit, output_limit);
-  }
-  if (gimbal_ladrc_pit_enable == 0U) g->out[GIMBAL_ACTR_PIT_IDX] = 0.0f;
+    // 本拍周期只在这里计算一次，后续各阶段直接使用
+    g->dt = (float)(now - g->last_wakeup_tick) / 1000.0f;
+    g->last_wakeup_tick = now;
+    const float assist_dt = g->dt > 0.0f && g->dt <= 0.02f ? g->dt : 0.002f;
 
-  /* 普通限位只禁止向外运动，不切模式或锁存故障。前馈和滤波完成后再做方向限位。 */
-  const float limited_pitch_output = JointLimit_Output(
-      g->feedback.eulr.imu.pit, g->out[GIMBAL_ACTR_PIT_IDX],
-      -GIMBAL_PITCH_SAFE_LIMIT_RAD, GIMBAL_PITCH_SAFE_LIMIT_RAD);
-  if (limited_pitch_output != g->out[GIMBAL_ACTR_PIT_IDX]) {
-    g->out[GIMBAL_ACTR_PIT_IDX] = limited_pitch_output;
-    LowPassFilter2p_Reset(&g->filter_out[GIMBAL_ACTR_PIT_IDX], 0.0f);
-    LADRC_Reset(&g->ladrc[GIMBAL_ACTR_PIT_IDX],
-                 g->feedback.eulr.imu.pit, g->feedback.eulr_rate.y);
-    GimbalFriction_Reset(&gimbal_pitch_friction);
-    GimbalBreakaway_Reset(&gimbal_pitch_breakaway);
-  }
+    // Yaw 世界航向由 IMU 与编码器共同维持，底盘转动不能直接替换为编码器角
+    Gimbal_UpdateEulerRate(g);
+    const float yaw_continuous = AngleAssist_Update(
+        &g->yaw_assist, g->feedback.eulr.imu.yaw, g->feedback.eulr_rate.z * assist_dt,
+        g->encoder_delta, g->encoder_fresh);
+    g->yaw_control_feedback = fmodf(yaw_continuous, M_2PI);
+    if (g->yaw_control_feedback < 0.0f)
+    {
+        g->yaw_control_feedback += M_2PI;
+    }
 
-  /* 处理电机反装 */
-  if (g->param->reverse.yaw)
-    g->out[GIMBAL_ACTR_YAW_IDX] = -g->out[GIMBAL_ACTR_YAW_IDX];
-  if (g->param->reverse.pit)
-    g->out[GIMBAL_ACTR_PIT_IDX] = -g->out[GIMBAL_ACTR_PIT_IDX];
+    // 记录起控瞬间：进入角度模式后的第一帧增量属于旧模式，丢弃并捕获当前位置
+    const uint8_t entering_absolute =
+        g->mode != GIMBAL_MODE_ABSOLUTE && g_cmd->mode == GIMBAL_MODE_ABSOLUTE;
+    Gimbal_SetMode(g, g_cmd->mode);
+    const uint8_t capture = entering_absolute && g_cmd->stick_rate_valid;
+    const float delta_yaw = capture ? 0.0f : -g_cmd->delta_eulr.yaw;
+    const float delta_pit = capture ? 0.0f : -g_cmd->delta_eulr.pit;
 
-  if (g->out[GIMBAL_ACTR_YAW_IDX] < 0.f) {
-    __NOP();
-  }
+    // Yaw 目标按单圈角度累加，遥控正方向与云台坐标相反
+    CircleAdd(&g->setpoint.eulr.yaw, delta_yaw, M_2PI);
 
-  if (g->out[GIMBAL_ACTR_PIT_IDX] > 0.5f) {
-    __NOP();
-  }
-  return 0;
+    // Pitch 目标先累加再夹到软限位，反馈使用 IMU 带符号角
+    const float requested_pitch = g->setpoint.eulr.pit + delta_pit;
+    g->setpoint.eulr.pit = JointLimit_Target(
+        requested_pitch, -GIMBAL_PITCH_SAFE_LIMIT_RAD, GIMBAL_PITCH_SAFE_LIMIT_RAD);
+    g->pit_limit_active =
+        fabsf(g->setpoint.eulr.pit - requested_pitch) > 0.00001f ||
+        fabsf(g->feedback.eulr.imu.pit) >= GIMBAL_PITCH_SAFE_LIMIT_RAD;
+
+    // 摇杆角速度与角度增量同向，作为微分项参考；关闭前馈时传 NAN
+    const uint8_t use_stick_ff = gimbal_stick_ff_enable != 0U && g_cmd->stick_rate_valid;
+    const float yaw_reference_rate =
+        !use_stick_ff ? NAN : (capture ? 0.0f : -g_cmd->stick_rate_rad_s.yaw);
+    float pit_reference_rate = NAN;
+    if (use_stick_ff)
+    {
+        pit_reference_rate = capture ? 0.0f : -g_cmd->stick_rate_rad_s.pit;
+        // 目标或反馈已在限位时禁止继续向外的速度前馈，保留向内动作
+        pit_reference_rate = JointLimit_Output(g->setpoint.eulr.pit, pit_reference_rate,
+                                               -GIMBAL_PITCH_SAFE_LIMIT_RAD,
+                                               GIMBAL_PITCH_SAFE_LIMIT_RAD);
+        pit_reference_rate = JointLimit_Output(g->feedback.eulr.imu.pit, pit_reference_rate,
+                                               -GIMBAL_PITCH_SAFE_LIMIT_RAD,
+                                               GIMBAL_PITCH_SAFE_LIMIT_RAD);
+    }
+
+    // 保存本拍参考角速度，供遥测和在线整定判断前馈是否生效
+    g->reference_rate[GIMBAL_ACTR_YAW_IDX] = isfinite(yaw_reference_rate) ? yaw_reference_rate : 0.0f;
+    g->reference_rate[GIMBAL_ACTR_PIT_IDX] = isfinite(pit_reference_rate) ? pit_reference_rate : 0.0f;
+
+    // 增量只消费一次，防止重复累加
+    AHRS_ResetEulr(&g_cmd->delta_eulr);
+
+    // CAN 指令已按反装方向下发，观测器输入需要翻回控制方向
+    const float previous_yaw = g->param->reverse.yaw ? -previous_output.named.yaw :
+                                                       previous_output.named.yaw;
+    const float previous_pit = g->param->reverse.pit ? -previous_output.named.pit :
+                                                       previous_output.named.pit;
+
+    // 只有角度模式闭环，其余模式统一清零输出并等待重新起控
+    switch (g->mode)
+    {
+        case GIMBAL_MODE_ABSOLUTE:
+            Gimbal_ControlAxis(g, GIMBAL_ACTR_YAW_IDX, gimbal_ladrc_yaw_enable,
+                               g->setpoint.eulr.yaw, g->yaw_control_feedback,
+                               g->feedback.eulr_rate.z, yaw_reference_rate, previous_yaw);
+            Gimbal_ControlAxis(g, GIMBAL_ACTR_PIT_IDX, gimbal_ladrc_pit_enable,
+                               g->setpoint.eulr.pit, g->feedback.eulr.imu.pit,
+                               g->feedback.eulr_rate.y, pit_reference_rate, previous_pit);
+            break;
+
+        case GIMBAL_MODE_RELAX:
+        case GIMBAL_MODE_RELATIVE:
+        default:
+            for (uint8_t i = 0; i < GIMBAL_ACTR_NUM; i++)
+            {
+                g->ladrc_active[i] = 0U;
+                g->out[i] = 0.0f;
+            }
+            break;
+    }
+
+    // Pitch 机械限位只禁止继续向外运动；观测器下一拍使用限幅后的实际指令
+    g->out[GIMBAL_ACTR_PIT_IDX] = JointLimit_Output(
+        g->feedback.eulr.imu.pit, g->out[GIMBAL_ACTR_PIT_IDX],
+        -GIMBAL_PITCH_SAFE_LIMIT_RAD, GIMBAL_PITCH_SAFE_LIMIT_RAD);
+
+    // 控制量在控制方向计算，最后统一翻到电机安装方向
+    if (g->param->reverse.yaw)
+    {
+        g->out[GIMBAL_ACTR_YAW_IDX] = -g->out[GIMBAL_ACTR_YAW_IDX];
+    }
+    if (g->param->reverse.pit)
+    {
+        g->out[GIMBAL_ACTR_PIT_IDX] = -g->out[GIMBAL_ACTR_PIT_IDX];
+    }
+    return GIMBAL_OK;
 }
 
-/**
- * \brief 复制云台输出值
- *
- * \param s 包含云台数据的结构体
- * \param out CAN设备云台输出结构体
- */
-void Gimbal_DumpOutput(Gimbal_t *g, CAN_GimbalOutput_t *out) {
-  out->named.yaw = g->out[GIMBAL_ACTR_YAW_IDX];
-  out->named.pit = g->out[GIMBAL_ACTR_PIT_IDX];
+void Gimbal_DumpOutput(Gimbal_t *g, CAN_GimbalOutput_t *out)
+{
+    out->named.yaw = g->out[GIMBAL_ACTR_YAW_IDX];
+    out->named.pit = g->out[GIMBAL_ACTR_PIT_IDX];
 }
-
-/**
- * \brief 清空输出值
- *
- * \param output 要清空的结构体
- */
-void Gimbal_ResetOutput(CAN_GimbalOutput_t *output) {
-  int i = 0;
-  for (i = 0; i < 3; i++) {
-    output->as_array[i] = 0.0f;
-  }
-}
-
-/**
- * @brief 导出云台UI数据
- *
- * @param g 云台结构体
- * @param ui UI结构体
- */
-
